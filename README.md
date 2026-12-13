@@ -2,6 +2,8 @@
 
 **Pure-Python AST-to-Z3 symbolic verification for isolated Python laws.**
 
+Documentation: [https://faycalraghibi.github.io/tadasu/](https://faycalraghibi.github.io/tadasu/)
+
 `tadasu` (正す / 糺す — *to verify, correct, or make right*) verifies mathematical invariants on pure, type-annotated Python domain logic using `z3-solver`, while keeping specifications physically separated from the implementation files they govern.
 
 - **Hard trust boundary:** Application modules require **zero** `tadasu` imports. Invariants live in separate `laws.py` files owned by humans and protected via Git `CODEOWNERS` and `tadasu check --locked-against <git-ref>`.
@@ -140,7 +142,7 @@ tadasu --version
 
 ## Documentation
 
-Build the Sphinx HTML documentation locally:
+Read the hosted Sphinx documentation at [https://faycalraghibi.github.io/tadasu/](https://faycalraghibi.github.io/tadasu/), or build it locally:
 
 ```bash
 pip install -e ".[docs]"

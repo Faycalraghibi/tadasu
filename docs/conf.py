@@ -20,6 +20,7 @@ release = __version__
 
 extensions = [
     "sphinx.ext.autodoc",
+    "sphinx.ext.githubpages",
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
     "sphinx_copybutton",
@@ -40,6 +41,9 @@ html_theme = "furo"
 html_title = f"tadasu {release}"
 html_theme_options = {
     "sidebar_hide_name": False,
+    "source_repository": "https://github.com/Faycalraghibi/tadasu/",
+    "source_branch": "main",
+    "source_directory": "docs/",
     "light_css_variables": {
         "color-brand-primary": "#9e2a2b",
         "color-brand-content": "#8c2324",
