@@ -46,7 +46,30 @@ def check_paths(
     locked_against: str | None = None,
     extra_roots: Sequence[Path] = (),
 ) -> CheckReport:
-    """Discover, resolve, lower, cache, and verify all tadasu laws under ``paths`` or ``base_dir``."""
+    """Discover, resolve, lower, cache, and verify all tadasu laws.
+
+    Args:
+        paths: Optional law files or directories to verify. When empty, scans
+            ``base_dir`` recursively for ``laws.py``, ``*_laws.py``, and ``laws/**/*.py``.
+        base_dir: Root directory used for configuration, discovery, and relative paths.
+            Defaults to the current working directory.
+        timeout_ms: Optional per-law Z3 timeout override in milliseconds.
+        use_cache: Whether to read from and write to the Merkle verdict cache.
+        cache_dir: Optional override for the verdict cache directory.
+        locked_against: Optional Git reference (e.g., ``"origin/main"`` or ``"HEAD"``).
+            When set, raises ``OperationalError`` if any law file in scope differs
+            from that commit or is untracked.
+        extra_roots: Additional module resolution roots prepended to ``ProjectResolver``.
+
+    Returns:
+        Aggregated ``CheckReport`` containing summary counts, exit code, and
+        per-law ``LawResult`` entries.
+
+    Raises:
+        OperationalError: If configuration is invalid, a target path is missing,
+            zero laws are discovered, a file fails parsing or import resolution,
+            or ``--locked-against`` detects tampered law files.
+    """
     run_start = time.perf_counter()
     resolved_base_dir = (base_dir if base_dir is not None else Path.cwd()).resolve()
     if not resolved_base_dir.exists():

@@ -174,7 +174,18 @@ def build_report(
     duration_ms: float,
     tool_version: str,
 ) -> CheckReport:
-    """Aggregate per-law results into a ``CheckReport`` with strict exit code precedence."""
+    """Aggregate per-law results into a ``CheckReport`` with strict exit code precedence.
+
+    Args:
+        results: Ordered sequence of ``LawResult`` outcomes for all checked laws.
+        duration_ms: Total verification run wall-clock duration in milliseconds.
+        tool_version: Version string of ``tadasu`` embedded in the report.
+
+    Returns:
+        Completed ``CheckReport`` with ``exit_code`` set to ``0`` (all proved),
+        ``1`` (any falsified or vacuous), ``2`` (any unknown or unsupported),
+        or ``3`` (zero laws checked).
+    """
     counts = {verdict: 0 for verdict in Verdict}
     cached_count = 0
     for result in results:

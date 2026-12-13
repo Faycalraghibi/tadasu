@@ -15,8 +15,11 @@ class AssumptionRejected(Exception):
 def require(condition: bool) -> None:
     """Assert a precondition for both symbolic verification and runtime execution.
 
+    Args:
+        condition: Boolean condition assumed to hold on the current execution path.
+
     Raises:
-        AssumptionRejected: If ``condition`` is falsy at runtime.
+        AssumptionRejected: If ``condition`` is falsy when executed at runtime.
     """
     if not condition:
         raise AssumptionRejected("Assumption rejected")
@@ -47,6 +50,17 @@ def law(_fn: Callable[..., Any] | None = None, *, timeout_ms: int | None = None)
     Supports bare ``@law`` and parameterized ``@law(timeout_ms=...)`` forms.
     Returns the original function unchanged after attaching discovery metadata
     so runtime behavior and source inspection remain intact.
+
+    Args:
+        _fn: Decorated law function when used as bare ``@law``.
+        timeout_ms: Optional positive Z3 solver timeout override in milliseconds.
+
+    Returns:
+        The original function when used as ``@law``, or a decorator callable when
+        used as ``@law(timeout_ms=...)``.
+
+    Raises:
+        ValueError: If ``timeout_ms`` is not a positive integer.
     """
     _validate_timeout_ms(timeout_ms)
     if _fn is not None:
