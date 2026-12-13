@@ -19,7 +19,7 @@ from tadasu.models import (
     SourceSpan,
     Verdict,
 )
-from tadasu.resolver import LawSlice, ResolvedSymbol
+from tadasu.resolver import LawSlice, ResolvedSymbol, SymbolKind
 
 CACHE_SCHEMA_VERSION = "1"
 
@@ -84,13 +84,205 @@ def _sha256_json(payload: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _hash_symbol(symbol: ResolvedSymbol) -> str:
+def _extract_target_names(target: ast.expr) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_extract_target_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _extract_target_names(target.value)
+    return []
+
+
+def _collect_arg_names(args: ast.arguments) -> set[str]:
+    names: set[str] = set()
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        names.add(arg.arg)
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _collect_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    names = _collect_arg_names(fn.args)
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            return
+        if isinstance(node, ast.Lambda):
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.NamedExpr):
+                    names.add(sub.target.id)
+            return
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                names.update(_extract_target_names(target))
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            names.update(_extract_target_names(node.target))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    names.update(_extract_target_names(item.optional_vars))
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            names.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            names.add(node.target.id)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            names.add(node.rest)
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    for stmt in fn.body:
+        _visit(stmt)
+    return frozenset(names)
+
+
+def _collect_free_names(node: ast.AST) -> frozenset[str]:
+    free: set[str] = set()
+
+    def _walk_args_metadata(args: ast.arguments, shadowed: frozenset[str]) -> None:
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            if arg.annotation is not None:
+                _walk(arg.annotation, shadowed)
+        if args.vararg is not None and args.vararg.annotation is not None:
+            _walk(args.vararg.annotation, shadowed)
+        if args.kwarg is not None and args.kwarg.annotation is not None:
+            _walk(args.kwarg.annotation, shadowed)
+        for default in args.defaults:
+            _walk(default, shadowed)
+        for kw_default in args.kw_defaults:
+            if kw_default is not None:
+                _walk(kw_default, shadowed)
+
+    def _walk(cur: ast.AST, shadowed: frozenset[str]) -> None:
+        if isinstance(cur, ast.Name):
+            if isinstance(cur.ctx, ast.Load) and cur.id not in shadowed:
+                free.add(cur.id)
+            return
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in cur.decorator_list:
+                _walk(dec, shadowed)
+            _walk_args_metadata(cur.args, shadowed)
+            if cur.returns is not None:
+                _walk(cur.returns, shadowed)
+            body_shadowed = shadowed | _collect_local_bindings(cur)
+            for stmt in cur.body:
+                _walk(stmt, body_shadowed)
+            return
+        if isinstance(cur, ast.Lambda):
+            for default in cur.args.defaults:
+                _walk(default, shadowed)
+            for kw_default in cur.args.kw_defaults:
+                if kw_default is not None:
+                    _walk(kw_default, shadowed)
+            _walk(cur.body, shadowed | _collect_arg_names(cur.args))
+            return
+        if isinstance(cur, ast.ClassDef):
+            for dec in cur.decorator_list:
+                _walk(dec, shadowed)
+            for base in cur.bases:
+                _walk(base, shadowed)
+            for kw in cur.keywords:
+                _walk(kw.value, shadowed)
+            for stmt in cur.body:
+                _walk(stmt, shadowed)
+            return
+        if isinstance(cur, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            comp_shadowed = set(shadowed)
+            for gen in cur.generators:
+                _walk(gen.iter, frozenset(comp_shadowed))
+                comp_shadowed.update(_extract_target_names(gen.target))
+                for cond in gen.ifs:
+                    _walk(cond, frozenset(comp_shadowed))
+            _walk(cur.elt, frozenset(comp_shadowed))
+            return
+        if isinstance(cur, ast.DictComp):
+            comp_shadowed = set(shadowed)
+            for gen in cur.generators:
+                _walk(gen.iter, frozenset(comp_shadowed))
+                comp_shadowed.update(_extract_target_names(gen.target))
+                for cond in gen.ifs:
+                    _walk(cond, frozenset(comp_shadowed))
+            frozen_comp = frozenset(comp_shadowed)
+            _walk(cur.key, frozen_comp)
+            _walk(cur.value, frozen_comp)
+            return
+        for child in ast.iter_child_nodes(cur):
+            _walk(child, shadowed)
+
+    _walk(node, frozenset())
+    return frozenset(free)
+
+
+def _extract_import_bindings(file_path: Path) -> dict[str, tuple[str, ...]]:
+    if not file_path.is_file():
+        return {}
+    try:
+        source = file_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(file_path))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return {}
+
+    bindings: dict[str, set[str]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                bindings.setdefault(bound, set()).add(f"import:{alias.name}")
+        elif isinstance(stmt, ast.ImportFrom):
+            mod_spec = f"{'.' * stmt.level}{stmt.module or ''}"
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                bindings.setdefault(bound, set()).add(f"from:{mod_spec}:{alias.name}")
+    return {name: tuple(sorted(targets)) for name, targets in bindings.items()}
+
+
+def _relevant_imports(
+    node: ast.AST,
+    file_imports: dict[str, tuple[str, ...]],
+) -> list[tuple[str, tuple[str, ...]]]:
+    if not file_imports:
+        return []
+    free_names = _collect_free_names(node)
+    return sorted(
+        (name, file_imports[name])
+        for name in free_names
+        if name in file_imports
+    )
+
+
+def _hash_symbol(
+    symbol: ResolvedSymbol,
+    imports_for_file: dict[Path, dict[str, tuple[str, ...]]],
+) -> str:
+    if symbol.kind == SymbolKind.STDLIB_TYPE:
+        sym_imports: list[tuple[str, tuple[str, ...]]] = []
+    else:
+        resolved = symbol.file_path.resolve()
+        if resolved not in imports_for_file:
+            imports_for_file[resolved] = _extract_import_bindings(resolved)
+        sym_imports = _relevant_imports(symbol.node, imports_for_file[resolved])
+
     return _sha256_json(
         [
             symbol.module_name,
             symbol.name,
             symbol.kind.value,
             canonicalize_ast(symbol.node),
+            sym_imports,
         ]
     )
 
@@ -103,8 +295,15 @@ def compute_slice_merkle_key(
     timeout_ms: int,
 ) -> str:
     """Compute a transitive SHA-256 Merkle cache key for a ``LawSlice``."""
-    dep_hashes = [_hash_symbol(symbol) for symbol in law_slice.dependencies]
-    law_hash = hashlib.sha256(canonicalize_ast(law_slice.law_node).encode("utf-8")).hexdigest()
+    imports_for_file: dict[Path, dict[str, tuple[str, ...]]] = {}
+
+    law_file = law_slice.law.file_path.resolve()
+    if law_file not in imports_for_file:
+        imports_for_file[law_file] = _extract_import_bindings(law_file)
+    law_imports = _relevant_imports(law_slice.law_node, imports_for_file[law_file])
+
+    dep_hashes = [_hash_symbol(symbol, imports_for_file) for symbol in law_slice.dependencies]
+    law_hash = _sha256_json([canonicalize_ast(law_slice.law_node), law_imports])
     return _sha256_json(
         {
             "schema": CACHE_SCHEMA_VERSION,

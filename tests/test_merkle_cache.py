@@ -159,6 +159,86 @@ def test_merkle_sensitive_to_versions_and_timeout(tmp_path: Path) -> None:
     assert len({base, diff_tool, diff_z3, diff_timeout}) == 4
 
 
+def test_merkle_detects_swapped_import_aliases_with_transitive_dep(tmp_path: Path) -> None:
+    (tmp_path / "mod.py").write_text(
+        "def f(x: int) -> int:\n    return x\n\ndef g(x: int) -> int:\n    return f(x) + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "laws.py").write_text(
+        "from mod import f as a, g as b\n\ndef law_order(x: int) -> None:\n    assert a(x) < b(x)\n",
+        encoding="utf-8",
+    )
+    k1 = _key_for(tmp_path)
+
+    (tmp_path / "laws.py").write_text(
+        "from mod import f as b, g as a\n\ndef law_order(x: int) -> None:\n    assert a(x) < b(x)\n",
+        encoding="utf-8",
+    )
+    k2 = _key_for(tmp_path)
+    assert k1 != k2
+
+
+def test_merkle_detects_import_target_switch_even_for_identical_bodies(tmp_path: Path) -> None:
+    (tmp_path / "mod_a.py").write_text(
+        "def f(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "mod_b.py").write_text(
+        "def f(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "laws.py").write_text(
+        "from mod_a import f\n\ndef law_switch(x: int) -> None:\n    assert f(x) > x\n",
+        encoding="utf-8",
+    )
+    k_a = _key_for(tmp_path)
+
+    (tmp_path / "laws.py").write_text(
+        "from mod_b import f\n\ndef law_switch(x: int) -> None:\n    assert f(x) > x\n",
+        encoding="utf-8",
+    )
+    k_b = _key_for(tmp_path)
+    assert k_a != k_b
+
+
+def test_merkle_invalidates_on_transitive_enum_member_change(tmp_path: Path) -> None:
+    (tmp_path / "enums_mod.py").write_text(
+        "from enum import IntEnum\n\nclass Status(IntEnum):\n    OK = 1\n    ERR = 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "laws.py").write_text(
+        "from enums_mod import Status\n\ndef law_enum(s: Status) -> None:\n    assert s == Status.OK or s == Status.ERR\n",
+        encoding="utf-8",
+    )
+    k1 = _key_for(tmp_path)
+
+    (tmp_path / "enums_mod.py").write_text(
+        "from enum import IntEnum\n\nclass Status(IntEnum):\n    OK = 1\n    ERR = 3\n",
+        encoding="utf-8",
+    )
+    k2 = _key_for(tmp_path)
+    assert k1 != k2
+
+
+def test_merkle_ignores_unused_imports_in_dependencies(tmp_path: Path) -> None:
+    (tmp_path / "util.py").write_text(
+        "def f(x: int) -> int:\n    return x + 1\n\ndef unused() -> int:\n    return 0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "laws.py").write_text(
+        "from util import f\n\ndef law_a(x: int) -> None:\n    assert f(x) > x\n",
+        encoding="utf-8",
+    )
+    k1 = _key_for(tmp_path)
+
+    # Add an unused import (or one used only by `unused()`) -> digest MUST NOT change
+    (tmp_path / "util.py").write_text(
+        "import sqlite3\n\ndef f(x: int) -> int:\n    return x + 1\n\ndef unused() -> int:\n    return 0 if sqlite3 else 1\n",
+        encoding="utf-8",
+    )
+    assert _key_for(tmp_path) == k1
+
+
 def test_cache_roundtrip_all_persistable_verdicts_and_skips_unknown(tmp_path: Path) -> None:
     cache = VerdictCache(tmp_path / ".tadasu_cache")
 
