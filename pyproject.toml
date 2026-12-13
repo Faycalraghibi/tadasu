@@ -22,11 +22,6 @@ docs = [
     "sphinx-copybutton>=0.5.2",
 ]
 
-[project.urls]
-Homepage = "https://github.com/Faycalraghibi/tadasu"
-Documentation = "https://faycalraghibi.github.io/tadasu/"
-Repository = "https://github.com/Faycalraghibi/tadasu"
-
 [project.scripts]
 tadasu = "tadasu.cli:main"
 
