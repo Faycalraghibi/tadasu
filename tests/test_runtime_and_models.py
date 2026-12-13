@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import pytest
 from tadasu import AssumptionRejected, Verdict, FailureKind, law, require
@@ -15,9 +16,14 @@ from tadasu.models import (
 
 
 def test_runtime_does_not_eagerly_import_z3() -> None:
-    assert "tadasu.runtime" in sys.modules
-    # Importing tadasu top-level for @law / require must not force z3 import at runtime
-    assert "z3" not in sys.modules
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, tadasu; assert 'tadasu.runtime' in sys.modules and 'z3' not in sys.modules",
+        ],
+        check=True,
+    )
 
 
 def test_law_decorator_bare_and_parameterized() -> None:
@@ -30,11 +36,18 @@ def test_law_decorator_bare_and_parameterized() -> None:
     def law_b(x: int) -> None:
         assert x == x
 
+    @law()
+    def law_c(x: int) -> None:
+        assert x == x
+
     assert getattr(law_a, "__tadasu_law__") is True
     assert getattr(law_a, "__tadasu_timeout_ms__") is None
     assert getattr(law_b, "__tadasu_law__") is True
     assert getattr(law_b, "__tadasu_timeout_ms__") == 500
+    assert getattr(law_c, "__tadasu_law__") is True
+    assert getattr(law_c, "__tadasu_timeout_ms__") is None
     law_a(3)
+    law_c(5)
     with pytest.raises(AssumptionRejected):
         law_a(0)
 
@@ -48,6 +61,16 @@ def test_law_decorator_rejects_non_positive_timeout_ms() -> None:
     with pytest.raises(ValueError):
         @law(timeout_ms=-100)
         def law_negative(x: int) -> None:
+            assert x == x
+
+    with pytest.raises(ValueError):
+        @law(timeout_ms=True)
+        def law_bool_true(x: int) -> None:
+            assert x == x
+
+    with pytest.raises(ValueError):
+        @law(timeout_ms=False)
+        def law_bool_false(x: int) -> None:
             assert x == x
 
 
@@ -79,9 +102,56 @@ def test_exit_code_precedence_and_json_contract() -> None:
     r_fail = build_report([proved, unknown, falsified], duration_ms=2015.0, tool_version="0.1.0")
     assert r_fail.ok is False and r_fail.exit_code == 1
     payload = r_fail.to_json_dict()
+    assert set(payload.keys()) == {
+        "schema_version",
+        "tool_version",
+        "ok",
+        "exit_code",
+        "summary",
+        "results",
+    }
     assert payload["schema_version"] == "1.0"
-    assert payload["summary"]["falsified"] == 1
-    assert payload["results"][2]["failure"]["counterexample"] == {"x": "0"}
+    assert payload["tool_version"] == "0.1.0"
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 1
+    assert payload["summary"] == {
+        "total": 3,
+        "proved": 1,
+        "falsified": 1,
+        "vacuous": 0,
+        "unknown": 1,
+        "unsupported": 0,
+        "cached": 1,
+        "duration_ms": 2015.0,
+    }
+    assert len(payload["results"]) == 3
+    assert payload["results"][0] == {
+        "law_id": "laws.py::law_ok",
+        "file": "laws.py",
+        "line": 1,
+        "status": "PROVED",
+        "cached": True,
+        "duration_ms": 1.2,
+        "failure": None,
+        "diagnostic": None,
+    }
+    assert payload["results"][2] == {
+        "law_id": "laws.py::law_bad",
+        "file": "laws.py",
+        "line": 10,
+        "status": "FALSIFIED",
+        "cached": False,
+        "duration_ms": 12.4,
+        "failure": {
+            "kind": "AssertionFailed",
+            "file": "laws.py",
+            "line": 12,
+            "expression": "x > 0",
+            "message": None,
+            "counterexample": {"x": "0"},
+        },
+        "diagnostic": None,
+    }
 
 
 def test_exit_code_empty_vacuous_and_unsupported() -> None:
@@ -107,6 +177,13 @@ def test_exit_code_empty_vacuous_and_unsupported() -> None:
     assert r_unsup.ok is False
     assert r_unsup.exit_code == 2
     assert r_unsup.summary.unsupported == 1
+    unsup_payload = r_unsup.to_json_dict()
+    assert unsup_payload["results"][0]["diagnostic"] == {
+        "message": "loops unsupported",
+        "file": "laws.py",
+        "line": 9,
+        "col": 4,
+    }
 
     r_vac = build_report([vacuous, unsupported], duration_ms=1.5, tool_version="0.1.0")
     assert r_vac.ok is False

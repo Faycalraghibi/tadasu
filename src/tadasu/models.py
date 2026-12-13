@@ -70,7 +70,6 @@ class FailureDetail:
             "kind": self.kind.value,
             "file": self.span.file,
             "line": self.span.line,
-            "col": self.span.col,
             "expression": self.expression,
             "message": self.message,
             "counterexample": dict(self.counterexample),
