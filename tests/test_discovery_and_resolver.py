@@ -416,3 +416,162 @@ def test_resolve_name_and_attribute_for_allowed_stdlib_types(tmp_path: Path) -> 
     assert lit_sym is not None and lit_sym.kind == SymbolKind.STDLIB_TYPE
     assert enum_sym is not None and enum_sym.kind == SymbolKind.STDLIB_TYPE
     assert opt_sym is None
+
+
+def test_init_submodule_reexports_resolve_cleanly(tmp_path: Path) -> None:
+    import ast as py_ast
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "from . import submod\n"
+        "from . import submod as alias_sub\n",
+        encoding="utf-8",
+    )
+    (pkg / "submod.py").write_text(
+        "STEP = 5\n"
+        "def fn(x: int) -> int:\n"
+        "    return x + STEP\n",
+        encoding="utf-8",
+    )
+    law_file = tmp_path / "reexport_laws.py"
+    law_file.write_text(
+        "from pkg import submod, alias_sub\n"
+        "import pkg\n\n"
+        "def law_via_from(x: int) -> None:\n"
+        "    assert submod.fn(x) == alias_sub.fn(x)\n\n"
+        "def law_via_pkg_attr(x: int) -> None:\n"
+        "    assert pkg.submod.fn(x) == pkg.alias_sub.fn(x)\n",
+        encoding="utf-8",
+    )
+
+    resolver = ProjectResolver([tmp_path])
+    # Direct resolver queries must not trigger circular import errors
+    assert resolver.resolve_name(law_file, "submod") is None
+    sym1 = resolver.resolve_attribute(law_file, py_ast.Name(id="submod"), "fn")
+    sym2 = resolver.resolve_attribute(
+        law_file,
+        py_ast.Attribute(value=py_ast.Name(id="pkg"), attr="submod"),
+        "fn",
+    )
+    assert sym1 is not None and sym1.name == "fn" and sym1.module_name == "pkg.submod"
+    assert sym2 is not None and sym2.name == "fn" and sym2.module_name == "pkg.submod"
+
+    laws = discover_laws_in_file(law_file, tmp_path)
+    for item in laws:
+        sliced = resolver.collect_law_slice(item)
+        assert [(s.name, s.kind, s.module_name) for s in sliced.dependencies] == [
+            ("STEP", SymbolKind.CONSTANT, "pkg.submod"),
+            ("fn", SymbolKind.FUNCTION, "pkg.submod"),
+        ]
+
+
+def test_wildcard_imports_rejected_with_diagnostic_span(tmp_path: Path) -> None:
+    (tmp_path / "helper.py").write_text(
+        "def inc(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    law_direct = tmp_path / "wild_direct_laws.py"
+    law_direct.write_text(
+        "from helper import *\n"
+        "def law_wild(x: int) -> None:\n"
+        "    assert inc(x) > x\n",
+        encoding="utf-8",
+    )
+    resolver = ProjectResolver([tmp_path])
+    with pytest.raises(UnsupportedFeatureError) as exc1:
+        resolver.collect_law_slice(discover_laws_in_file(law_direct, tmp_path)[0])
+    assert exc1.value.diagnostic.span.line == 1
+
+    (tmp_path / "svc.py").write_text(
+        "from helper import *\n"
+        "def run(x: int) -> int:\n"
+        "    return inc(x)\n",
+        encoding="utf-8",
+    )
+    law_trans = tmp_path / "wild_trans_laws.py"
+    law_trans.write_text(
+        "from svc import run\n"
+        "def law_trans(x: int) -> None:\n"
+        "    assert run(x) > x\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(UnsupportedFeatureError) as exc2:
+        resolver.collect_law_slice(discover_laws_in_file(law_trans, tmp_path)[0])
+    assert exc2.value.diagnostic.span.line == 1
+
+
+def test_nested_def_lambda_and_local_imports_rejected(tmp_path: Path) -> None:
+    law_file = tmp_path / "nested_laws.py"
+    law_file.write_text(
+        "def law_nested_def(x: int) -> None:\n"
+        "    def inner(n: int) -> int:\n"
+        "        return 0 if n <= 0 else inner(n - 1)\n"
+        "    assert inner(x) == 0\n\n"
+        "def law_lambda(x: int) -> None:\n"
+        "    f = lambda v: v + 1\n"
+        "    assert f(x) > x\n\n"
+        "def law_local_import(x: int) -> None:\n"
+        "    import math\n"
+        "    assert x == x\n\n"
+        "def law_local_from_import(x: int) -> None:\n"
+        "    from tadasu import require\n"
+        "    assert x == x\n",
+        encoding="utf-8",
+    )
+    resolver = ProjectResolver([tmp_path])
+    laws = {item.func_name: item for item in discover_laws_in_file(law_file, tmp_path)}
+
+    with pytest.raises(UnsupportedFeatureError) as exc_def:
+        resolver.collect_law_slice(laws["law_nested_def"])
+    assert exc_def.value.diagnostic.span.line == 2
+
+    with pytest.raises(UnsupportedFeatureError) as exc_lam:
+        resolver.collect_law_slice(laws["law_lambda"])
+    assert exc_lam.value.diagnostic.span.line == 7
+
+    with pytest.raises(UnsupportedFeatureError) as exc_imp:
+        resolver.collect_law_slice(laws["law_local_import"])
+    assert exc_imp.value.diagnostic.span.line == 11
+
+    with pytest.raises(UnsupportedFeatureError) as exc_from:
+        resolver.collect_law_slice(laws["law_local_from_import"])
+    assert exc_from.value.diagnostic.span.line == 15
+
+
+def test_missing_submodule_in_dotted_import_raises_operational_error(tmp_path: Path) -> None:
+    import ast as py_ast
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+
+    law_dotted = tmp_path / "dotted_missing_laws.py"
+    law_dotted.write_text(
+        "import pkg.missing\n"
+        "def law_access(x: int) -> None:\n"
+        "    assert pkg.missing.fn(x) == x\n"
+        "def law_unused(x: int) -> None:\n"
+        "    assert x == x\n",
+        encoding="utf-8",
+    )
+    resolver = ProjectResolver([tmp_path])
+    with pytest.raises(OperationalError):
+        resolver.resolve_attribute(
+            law_dotted,
+            py_ast.Attribute(value=py_ast.Name(id="pkg"), attr="missing"),
+            "fn",
+        )
+    for item in discover_laws_in_file(law_dotted, tmp_path):
+        with pytest.raises(OperationalError):
+            resolver.collect_law_slice(item)
+
+    law_pkg_attr = tmp_path / "pkg_attr_missing_laws.py"
+    law_pkg_attr.write_text(
+        "import pkg\n"
+        "def law_attr_missing(x: int) -> None:\n"
+        "    assert pkg.missing.fn(x) == x\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(OperationalError):
+        resolver.collect_law_slice(discover_laws_in_file(law_pkg_attr, tmp_path)[0])

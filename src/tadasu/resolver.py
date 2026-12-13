@@ -85,6 +85,8 @@ class _ModuleIndex:
     mutable_const_errors: dict[str, Diagnostic]
     import_names: dict[str, _ImportedName]
     import_modules: dict[str, _ImportedModule]
+    imported_dotted_modules: dict[str, tuple[int, int]]
+    wildcard_imports: tuple[Diagnostic, ...]
 
 
 def _is_stdlib_module(module_name: str | None) -> bool:
@@ -268,6 +270,8 @@ class ProjectResolver:
         mutable_const_errors: dict[str, Diagnostic] = {}
         import_names: dict[str, _ImportedName] = {}
         import_modules: dict[str, _ImportedModule] = {}
+        imported_dotted_modules: dict[str, tuple[int, int]] = {}
+        wildcard_imports: list[Diagnostic] = []
         disp = self._display_path(file_path)
 
         def _record_def(name: str, kind: SymbolKind, node: ast.AST, conditional: bool = False) -> None:
@@ -327,9 +331,18 @@ class ProjectResolver:
                         lineno=stmt.lineno,
                         col=stmt.col_offset,
                     )
+                    if "." in alias.name:
+                        imported_dotted_modules[alias.name] = (stmt.lineno, stmt.col_offset)
             elif isinstance(stmt, ast.ImportFrom):
                 for alias in stmt.names:
                     if alias.name == "*":
+                        mod_desc = "." * stmt.level + (stmt.module or "")
+                        wildcard_imports.append(
+                            Diagnostic(
+                                f"Wildcard import 'from {mod_desc} import *' is not supported",
+                                SourceSpan(disp, stmt.lineno, stmt.col_offset),
+                            )
+                        )
                         continue
                     bound = alias.asname or alias.name
                     import_names[bound] = _ImportedName(
@@ -413,6 +426,8 @@ class ProjectResolver:
             mutable_const_errors=mutable_const_errors,
             import_names=import_names,
             import_modules=import_modules,
+            imported_dotted_modules=imported_dotted_modules,
+            wildcard_imports=tuple(wildcard_imports),
         )
 
     def _find_submodule_in_dir(self, package_dir: Path, name: str) -> Path | None:
@@ -517,6 +532,14 @@ class ProjectResolver:
                     f"Cannot resolve import '{mod_desc}' in {file_path}:{imp.lineno}"
                 )
 
+            if target_file == resolved and imp.level == 1 and not imp.module:
+                sub_file = self._find_submodule_in_dir(target_file.parent, imp.name)
+                if sub_file is not None:
+                    return None
+                raise OperationalError(
+                    f"Cannot import name '{imp.name}' from '.' in {file_path}:{imp.lineno}"
+                )
+
             target_idx = self._get_index(target_file)
             if imp.name in target_idx.definitions or imp.name in target_idx.import_names:
                 return self._resolve_in_module(target_file, imp.name, seen)
@@ -525,6 +548,9 @@ class ProjectResolver:
                 sub_file = self._find_submodule_in_dir(target_file.parent, imp.name)
                 if sub_file is not None:
                     return None
+
+            if target_idx.wildcard_imports:
+                raise UnsupportedFeatureError(target_idx.wildcard_imports[0])
 
             mod_desc = "." * imp.level + (imp.module or "")
             raise OperationalError(
@@ -543,6 +569,69 @@ class ProjectResolver:
         if name in local_shadowed:
             return None
         return self._resolve_in_module(file_path, name, set())
+
+    def _resolve_exported_module(
+        self,
+        module_file: Path,
+        attr: str,
+        seen: set[tuple[Path, str]],
+    ) -> _ModuleRef | None:
+        resolved = module_file.resolve()
+        key = (resolved, attr)
+        if key in seen:
+            raise OperationalError(f"Circular import resolving '{attr}' in {module_file}")
+        seen.add(key)
+
+        idx = self._get_index(resolved)
+        if attr in idx.definitions:
+            return None
+
+        if attr in idx.import_names:
+            imp = idx.import_names[attr]
+            if imp.level == 0 and (
+                imp.module in _ALLOWED_STDLIB_SYMBOLS or _is_stdlib_module(imp.module)
+            ):
+                return None
+            target_file = self._find_module_file(imp.module or "", imp.level, resolved)
+            if target_file is None:
+                mod_desc = "." * imp.level + (imp.module or "")
+                raise OperationalError(
+                    f"Cannot resolve import '{mod_desc}' in {module_file}:{imp.lineno}"
+                )
+            if target_file == resolved and imp.level == 1 and not imp.module:
+                sub_file = self._find_submodule_in_dir(resolved.parent, imp.name)
+                if sub_file is not None:
+                    return _ModuleRef(
+                        self._module_name_for_file(sub_file),
+                        sub_file,
+                        imp.lineno,
+                    )
+                raise OperationalError(
+                    f"Cannot import name '{imp.name}' from '.' in {module_file}:{imp.lineno}"
+                )
+            return self._resolve_exported_module(target_file, imp.name, seen)
+
+        if attr in idx.import_modules:
+            imp_mod = idx.import_modules[attr]
+            if imp_mod.module in _ALLOWED_STDLIB_SYMBOLS or _is_stdlib_module(imp_mod.module):
+                return _ModuleRef(imp_mod.module, None, imp_mod.lineno)
+            mod_file = self._find_module_file(imp_mod.module, 0, resolved)
+            if mod_file is None:
+                raise OperationalError(
+                    f"Cannot resolve import '{imp_mod.module}' in {module_file}:{imp_mod.lineno}"
+                )
+            return _ModuleRef(imp_mod.module, mod_file, imp_mod.lineno)
+
+        if resolved.name == "__init__.py":
+            sub_file = self._find_submodule_in_dir(resolved.parent, attr)
+            if sub_file is not None:
+                return _ModuleRef(
+                    self._module_name_for_file(sub_file),
+                    sub_file,
+                    1,
+                )
+
+        return None
 
     def _resolve_module_expr(
         self,
@@ -581,19 +670,16 @@ class ProjectResolver:
                     raise OperationalError(
                         f"Cannot resolve import '{mod_desc}' in {file_path}:{imp_name.lineno}"
                     )
+                mod_ref = self._resolve_exported_module(parent_file, imp_name.name, set())
+                if mod_ref is not None:
+                    return mod_ref
                 parent_idx = self._get_index(parent_file)
                 if (
                     imp_name.name not in parent_idx.definitions
                     and imp_name.name not in parent_idx.import_names
-                    and parent_file.name == "__init__.py"
                 ):
-                    sub_file = self._find_submodule_in_dir(parent_file.parent, imp_name.name)
-                    if sub_file is not None:
-                        return _ModuleRef(
-                            self._module_name_for_file(sub_file),
-                            sub_file,
-                            imp_name.lineno,
-                        )
+                    if parent_idx.wildcard_imports:
+                        raise UnsupportedFeatureError(parent_idx.wildcard_imports[0])
                     mod_desc = "." * imp_name.level + (imp_name.module or "")
                     raise OperationalError(
                         f"Cannot import name '{imp_name.name}' from '{mod_desc}' in {file_path}:{imp_name.lineno}"
@@ -611,17 +697,29 @@ class ProjectResolver:
                     return _ModuleRef(candidate_mod, None, parent_ref.lineno)
                 return None
 
-            parent_idx = self._get_index(parent_ref.file_path)
-            if expr.attr in parent_idx.definitions or expr.attr in parent_idx.import_names:
+            mod_ref = self._resolve_exported_module(parent_ref.file_path, expr.attr, set())
+            if mod_ref is not None:
+                return mod_ref
+
+            sym = self._resolve_in_module(parent_ref.file_path, expr.attr, set())
+            if sym is not None:
                 return None
-            if parent_ref.file_path.name == "__init__.py":
-                sub_file = self._find_submodule_in_dir(parent_ref.file_path.parent, expr.attr)
-                if sub_file is not None:
-                    return _ModuleRef(
-                        f"{parent_ref.module_name}.{expr.attr}",
-                        sub_file,
-                        parent_ref.lineno,
-                    )
+
+            idx = self._get_index(resolved)
+            dotted = f"{parent_ref.module_name}.{expr.attr}"
+            if dotted in idx.imported_dotted_modules or any(
+                k.startswith(f"{dotted}.") for k in idx.imported_dotted_modules
+            ):
+                lineno = idx.imported_dotted_modules.get(dotted, (parent_ref.lineno, 0))[0]
+                raise OperationalError(
+                    f"Cannot resolve import '{dotted}' in {file_path}:{lineno}"
+                )
+            if parent_ref.file_path.name == "__init__.py" and not (
+                expr.attr.startswith("__") and expr.attr.endswith("__")
+            ):
+                raise OperationalError(
+                    f"Cannot resolve submodule or symbol '{dotted}' in {file_path}:{parent_ref.lineno}"
+                )
             return None
 
         return None
@@ -639,7 +737,22 @@ class ProjectResolver:
             return None
         if mod_ref.file_path is None:
             return self._stdlib_symbol(mod_ref.module_name, attr)
-        return self._resolve_in_module(mod_ref.file_path, attr, set())
+        sym = self._resolve_in_module(mod_ref.file_path, attr, set())
+        if sym is not None:
+            return sym
+        if self._resolve_exported_module(mod_ref.file_path, attr, set()) is not None:
+            return None
+        mod_idx = self._get_index(mod_ref.file_path)
+        if mod_idx.wildcard_imports:
+            raise UnsupportedFeatureError(mod_idx.wildcard_imports[0])
+        idx = self._get_index(file_path)
+        dotted = f"{mod_ref.module_name}.{attr}"
+        if dotted in idx.imported_dotted_modules or any(
+            k.startswith(f"{dotted}.") for k in idx.imported_dotted_modules
+        ):
+            lineno = idx.imported_dotted_modules.get(dotted, (mod_ref.lineno, 0))[0]
+            raise OperationalError(f"Cannot resolve import '{dotted}' in {file_path}:{lineno}")
+        return None
 
     def _validate_symbol(self, symbol: ResolvedSymbol) -> None:
         if symbol.kind == SymbolKind.STDLIB_TYPE:
@@ -710,6 +823,21 @@ class ProjectResolver:
                 )
             )
 
+    def _validate_module_imports(self, file_path: Path) -> None:
+        resolved = file_path.resolve()
+        idx = self._get_index(resolved)
+        if idx.wildcard_imports:
+            raise UnsupportedFeatureError(idx.wildcard_imports[0])
+        for dotted, (lineno, _col) in idx.imported_dotted_modules.items():
+            top_pkg = dotted.split(".")[0]
+            if top_pkg in _ALLOWED_STDLIB_SYMBOLS or _is_stdlib_module(top_pkg):
+                continue
+            if self._find_module_file(top_pkg, 0, resolved) is not None:
+                if self._find_module_file(dotted, 0, resolved) is None:
+                    raise OperationalError(
+                        f"Cannot resolve import '{dotted}' in {file_path}:{lineno}"
+                    )
+
     def collect_law_slice(self, law: DiscoveredLaw) -> LawSlice:
         """Collect all transitively reachable pure symbols for ``law`` in topological order."""
         law_file = law.file_path.resolve()
@@ -737,6 +865,7 @@ class ProjectResolver:
                     SourceSpan(law.rel_file, law_stmt.lineno, law_stmt.col_offset),
                 )
             )
+        self._validate_module_imports(law_file)
 
         law_key = (law_file, law.func_name)
         visiting: list[tuple[Path, str]] = [law_key]
@@ -746,6 +875,7 @@ class ProjectResolver:
         def _visit_symbol(symbol: ResolvedSymbol) -> None:
             if symbol.kind == SymbolKind.STDLIB_TYPE:
                 return
+            self._validate_module_imports(symbol.file_path)
             self._validate_symbol(symbol)
             sym_key = (symbol.file_path.resolve(), symbol.name)
             if sym_key in visited:
@@ -870,26 +1000,35 @@ class ProjectResolver:
             local_shadowed: frozenset[str],
         ) -> None:
             if isinstance(node, ast.FunctionDef):
-                # Nested function definition inside a function body
-                _walk_function(file_path, node)
-                return
+                raise UnsupportedFeatureError(
+                    Diagnostic(
+                        f"Nested function '{node.name}' is not supported",
+                        SourceSpan(self._display_path(file_path), node.lineno, node.col_offset),
+                    )
+                )
+            if isinstance(node, ast.AsyncFunctionDef):
+                raise UnsupportedFeatureError(
+                    Diagnostic(
+                        f"async def '{node.name}' is not supported",
+                        SourceSpan(self._display_path(file_path), node.lineno, node.col_offset),
+                    )
+                )
+            if isinstance(node, ast.Lambda):
+                raise UnsupportedFeatureError(
+                    Diagnostic(
+                        "Lambda expressions are not supported",
+                        SourceSpan(self._display_path(file_path), node.lineno, node.col_offset),
+                    )
+                )
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                raise UnsupportedFeatureError(
+                    Diagnostic(
+                        "Function-local import statements are not supported",
+                        SourceSpan(self._display_path(file_path), node.lineno, node.col_offset),
+                    )
+                )
             if isinstance(node, ast.ClassDef):
                 _walk_class(file_path, node)
-                return
-            if isinstance(node, ast.Lambda):
-                for default in node.args.defaults:
-                    _walk_node(file_path, default, local_shadowed)
-                for kw_default in node.args.kw_defaults:
-                    if kw_default is not None:
-                        _walk_node(file_path, kw_default, local_shadowed)
-                lambda_params = {
-                    *(a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs))
-                }
-                if node.args.vararg is not None:
-                    lambda_params.add(node.args.vararg.arg)
-                if node.args.kwarg is not None:
-                    lambda_params.add(node.args.kwarg.arg)
-                _walk_node(file_path, node.body, local_shadowed | lambda_params)
                 return
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
                 _walk_comprehension(file_path, node.generators, [node.elt], local_shadowed)
