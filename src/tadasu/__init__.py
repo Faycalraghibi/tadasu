@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from tadasu.models import (
     CheckReport,
     CheckSummary,
@@ -16,6 +18,9 @@ from tadasu.models import (
     build_report,
 )
 from tadasu.runtime import AssumptionRejected, law, require
+
+if TYPE_CHECKING:
+    from tadasu.engine import check_paths as check_paths
 
 __version__ = "0.1.0"
 
@@ -33,6 +38,15 @@ __all__ = [
     "Verdict",
     "__version__",
     "build_report",
+    "check_paths",
     "law",
     "require",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "check_paths":
+        from tadasu.engine import check_paths
+
+        return check_paths
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
