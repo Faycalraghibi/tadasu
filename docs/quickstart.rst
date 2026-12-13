@@ -119,7 +119,7 @@ Z3 immediately finds a negative ``discount_bps`` that makes
 
 .. code-block:: text
 
-   FALSIFIED   billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:6) (38.4ms)
+   FALSIFIED   billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:7) (38.4ms)
      Failure (AssertionFailed) at billing/laws.py:16: 0 <= q.total_cents <= q.subtotal_cents
      Counterexample: tier = Tier.PRO, unit_cents = 100, qty = 1, discount_bps = -1000
    PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) (14.2ms)
@@ -140,17 +140,14 @@ Re-run ``tadasu check``:
 
 .. code-block:: text
 
-   PROVED      billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:6) (19.8ms)
-   PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) (0.4ms) [cached]
-   Summary: 2 total | 2 proved | 0 falsified | 0 vacuous | 0 unknown | 0 unsupported | 1 cached (20.2ms)
+   PROVED      billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:7) (19.8ms)
+   PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) (11.6ms)
+   Summary: 2 total | 2 proved | 0 falsified | 0 vacuous | 0 unknown | 0 unsupported | 0 cached (31.4ms)
 
-Notice two things:
-
-- ``law_total_conservation_and_bounds`` was re-verified because its transitive
-  dependency ``build_quote`` changed, and now passes as ``PROVED``.
-- ``law_free_tier_never_discounted`` was also re-evaluated if its dependency AST
-  changed; on a subsequent run with no code changes, **every** law hits the
-  Merkle cache under ``.tadasu_cache/``:
+Both laws are re-verified (``0 cached``) because both call ``build_quote``, so
+editing ``build_quote`` invalidates both transitive Merkle hashes. On a
+subsequent run with no code changes, **every** law hits the Merkle cache under
+``.tadasu_cache/``:
 
 .. code-block:: bash
 
@@ -158,7 +155,7 @@ Notice two things:
 
 .. code-block:: text
 
-   PROVED      billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:6) (0.4ms) [cached]
+   PROVED      billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:7) (0.4ms) [cached]
    PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) (0.3ms) [cached]
    Summary: 2 total | 2 proved | 0 falsified | 0 vacuous | 0 unknown | 0 unsupported | 2 cached (0.7ms)
 

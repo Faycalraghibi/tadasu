@@ -148,7 +148,7 @@ When ``tadasu check --json`` succeeds in running verification (exit codes ``0``,
        {
          "law_id": "billing/laws.py::law_total_conservation_and_bounds",
          "file": "billing/laws.py",
-         "line": 6,
+         "line": 7,
          "status": "FALSIFIED",
          "cached": false,
          "duration_ms": 38.4,

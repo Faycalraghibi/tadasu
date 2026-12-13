@@ -87,7 +87,8 @@ into buckets or fees):
    def law_split_conserves_total(amount: int, fee_bps: int) -> None:
        require(0 <= amount <= 1_000_000)
        require(0 <= fee_bps <= 10_000)
-       fee, net = compute_fee(amount, fee_bps), compute_net(amount, fee_bps)
+       fee = compute_fee(amount, fee_bps)
+       net = compute_net(amount, fee_bps)
        assert fee + net == amount
 
 Idempotence

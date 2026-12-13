@@ -100,9 +100,9 @@ tadasu check
 
 ```text
 FALSIFIED   billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:6) (38.4ms)
-  Failure (AssertionFailed) at billing/laws.py:16: 0 <= q.total_cents <= q.subtotal_cents
+  Failure (AssertionFailed) at billing/laws.py:15: 0 <= q.total_cents <= q.subtotal_cents
   Counterexample: tier = Tier.PRO, unit_cents = 100, qty = 1, discount_bps = -1000
-PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) (14.2ms)
+PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:19) (14.2ms)
 Summary: 2 total | 1 proved | 1 falsified | 0 vacuous | 0 unknown | 0 unsupported | 0 cached (52.6ms)
 ```
 
