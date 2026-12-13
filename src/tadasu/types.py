@@ -540,14 +540,25 @@ class Z3TypeRegistry:
             return cached
 
         sort_name = f"__tadasu_{self._id}_enum_{typ.qualname}"
+        canonical_names: list[str] = []
+        canonical_keys: list[tuple[type[str] | type[int], str | int]] = []
+        seen_keys: set[tuple[type[str] | type[int], str | int]] = set()
+        for member_name, member_val in typ.members:
+            val_key: tuple[type[str] | type[int], str | int] = (type(member_val), member_val)
+            if val_key not in seen_keys:
+                seen_keys.add(val_key)
+                canonical_names.append(member_name)
+                canonical_keys.append(val_key)
+
         ctor_names = [
             f"__tadasu_{self._id}_enum_{typ.qualname}::{member_name}"
-            for member_name, _ in typ.members
+            for member_name in canonical_names
         ]
         sort, consts = z3.EnumSort(sort_name, ctor_names)
+        key_to_const = dict(zip(canonical_keys, consts, strict=True))
         mapping = {
-            member_name: const
-            for (member_name, _), const in zip(typ.members, consts, strict=True)
+            member_name: key_to_const[(type(member_val), member_val)]
+            for member_name, member_val in typ.members
         }
         entry = (sort, mapping)
         self._enum_sorts[typ.qualname] = entry

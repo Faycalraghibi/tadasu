@@ -349,3 +349,37 @@ def test_mutual_recursion_empty_record_and_order_independent_str_literal_sort(tm
     assert reg.z3_sort(t1) == reg.z3_sort(t2)
     assert z3.eq(reg.str_literal_expr(t1, "a"), reg.str_literal_expr(t2, "a"))
 
+
+def test_aliased_enum_members_share_z3_constant_and_format_canonically(tmp_path: Path) -> None:
+    mod = tmp_path / "aliases.py"
+    mod.write_text(
+        "from enum import Enum\n\n"
+        "class Status(Enum):\n"
+        "    OK = 'ok'\n"
+        "    SUCCESS = 'ok'\n"
+        "    FAIL = 'fail'\n",
+        encoding="utf-8",
+    )
+    resolver = ProjectResolver([tmp_path])
+    reg = Z3TypeRegistry()
+    resolver.parse_file(mod)
+    sym = resolver.resolve_name(mod, "Status")
+    assert sym is not None
+    status_t = reg.resolve_class_type(sym, resolver)
+    assert isinstance(status_t, EnumType)
+
+    ok_expr = reg.enum_member_expr(status_t, "OK")
+    success_expr = reg.enum_member_expr(status_t, "SUCCESS")
+    fail_expr = reg.enum_member_expr(status_t, "FAIL")
+
+    assert z3.eq(ok_expr, success_expr)
+    s_neg = z3.Solver()
+    s_neg.add(ok_expr != success_expr)
+    assert s_neg.check() == z3.unsat
+
+    s_sat = z3.Solver()
+    s_sat.add(success_expr != fail_expr)
+    assert s_sat.check() == z3.sat
+    assert reg.format_model_value(s_sat.model(), success_expr, status_t) == "Status.OK"
+
+
