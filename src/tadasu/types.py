@@ -79,16 +79,21 @@ TadasuType: TypeAlias = (
 )
 
 
-def _span(file_path: Path, node: ast.AST) -> SourceSpan:
+def _span(file_path: Path, node: ast.AST, resolver: ProjectResolver) -> SourceSpan:
     return SourceSpan(
-        file_path.as_posix(),
+        resolver.display_path(file_path),
         getattr(node, "lineno", 1),
         getattr(node, "col_offset", 0),
     )
 
 
-def _unsupported(message: str, file_path: Path, node: ast.AST) -> UnsupportedFeatureError:
-    return UnsupportedFeatureError(Diagnostic(message, _span(file_path, node)))
+def _unsupported(
+    message: str,
+    file_path: Path,
+    node: ast.AST,
+    resolver: ProjectResolver,
+) -> UnsupportedFeatureError:
+    return UnsupportedFeatureError(Diagnostic(message, _span(file_path, node, resolver)))
 
 
 def _is_docstring_stmt(stmt: ast.stmt) -> bool:
@@ -173,6 +178,7 @@ class Z3TypeRegistry:
                     f"Unsupported type annotation '{ast.unparse(node)}'",
                     file_path,
                     node,
+                    resolver,
                 )
             if node.id == "int":
                 return IntType()
@@ -182,6 +188,7 @@ class Z3TypeRegistry:
                 f"Unsupported type annotation '{node.id}'",
                 file_path,
                 node,
+                resolver,
             )
 
         if isinstance(node, ast.Attribute):
@@ -192,6 +199,7 @@ class Z3TypeRegistry:
                 f"Unsupported type annotation '{ast.unparse(node)}'",
                 file_path,
                 node,
+                resolver,
             )
 
         if isinstance(node, ast.Subscript):
@@ -201,23 +209,31 @@ class Z3TypeRegistry:
                     f"Unsupported type annotation '{ast.unparse(node)}'",
                     file_path,
                     node,
+                    resolver,
                 )
-            return self._parse_literal_subscript(file_path, node)
+            return self._parse_literal_subscript(file_path, node, resolver)
 
         raise _unsupported(
             f"Unsupported type annotation '{ast.unparse(node)}'",
             file_path,
             node,
+            resolver,
         )
 
     def _parse_literal_subscript(
         self,
         file_path: Path,
         node: ast.Subscript,
+        resolver: ProjectResolver,
     ) -> LiteralType:
         elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
         if not elts:
-            raise _unsupported("Empty Literal[...] type is not supported", file_path, node)
+            raise _unsupported(
+                "Empty Literal[...] type is not supported",
+                file_path,
+                node,
+                resolver,
+            )
 
         values: list[str | int | bool] = []
         kind: TypingLiteral["str", "int", "bool"] | None = None
@@ -228,6 +244,7 @@ class Z3TypeRegistry:
                     f"Unsupported Literal value '{ast.unparse(elt)}'",
                     file_path,
                     elt,
+                    resolver,
                 )
             if isinstance(val, bool):
                 elem_kind: TypingLiteral["str", "int", "bool"] = "bool"
@@ -243,6 +260,7 @@ class Z3TypeRegistry:
                     "Mixed-type Literal[...] is not supported",
                     file_path,
                     node,
+                    resolver,
                 )
             values.append(val)
 
@@ -261,6 +279,7 @@ class Z3TypeRegistry:
                 f"Symbol '{symbol.name}' is not a class definition",
                 symbol.file_path,
                 symbol.node,
+                resolver,
             )
 
         qualname = f"{symbol.module_name}.{symbol.name}"
@@ -273,6 +292,7 @@ class Z3TypeRegistry:
                 f"Recursive record type '{qualname}' is not supported",
                 symbol.file_path,
                 symbol.node,
+                resolver,
             )
 
         self._resolving_classes.append(qualname)
@@ -297,9 +317,9 @@ class Z3TypeRegistry:
         if len(cls.bases) == 1 and not cls.decorator_list and not cls.keywords:
             base_sym = _resolve_expr_symbol(file_path, cls.bases[0], resolver)
             if _is_stdlib_symbol(base_sym, "enum", "Enum"):
-                return self._parse_enum_class(symbol, qualname, cls, is_int_enum=False)
+                return self._parse_enum_class(symbol, qualname, cls, resolver, is_int_enum=False)
             if _is_stdlib_symbol(base_sym, "enum", "IntEnum"):
-                return self._parse_enum_class(symbol, qualname, cls, is_int_enum=True)
+                return self._parse_enum_class(symbol, qualname, cls, resolver, is_int_enum=True)
             if _is_stdlib_symbol(base_sym, "typing", "NamedTuple"):
                 fields = self._parse_record_fields(file_path, cls, resolver)
                 return RecordType(
@@ -322,6 +342,7 @@ class Z3TypeRegistry:
             f"Unsupported class '{cls.name}'; expected Enum, IntEnum, NamedTuple, or @dataclass(frozen=True)",
             file_path,
             cls,
+            resolver,
         )
 
     def _validate_frozen_dataclass_header(
@@ -349,24 +370,28 @@ class Z3TypeRegistry:
                 f"Extra decorators on @dataclass '{cls.name}' are not supported",
                 file_path,
                 cls,
+                resolver,
             )
         if cls.bases or cls.keywords:
             raise _unsupported(
                 f"Inheritance on @dataclass '{cls.name}' is not supported",
                 file_path,
                 cls,
+                resolver,
             )
         if not isinstance(dataclass_dec, ast.Call):
             raise _unsupported(
                 f"@dataclass '{cls.name}' must specify frozen=True",
                 file_path,
                 dataclass_dec,
+                resolver,
             )
         if dataclass_dec.args:
             raise _unsupported(
                 "Positional arguments to @dataclass are not supported",
                 file_path,
                 dataclass_dec,
+                resolver,
             )
 
         frozen_true = False
@@ -376,6 +401,7 @@ class Z3TypeRegistry:
                     "Unpacked keyword arguments to @dataclass are not supported",
                     file_path,
                     dataclass_dec,
+                    resolver,
                 )
             if kw.arg == "frozen":
                 if isinstance(kw.value, ast.Constant) and kw.value.value is True:
@@ -385,6 +411,7 @@ class Z3TypeRegistry:
                         f"@dataclass '{cls.name}' must specify frozen=True",
                         file_path,
                         dataclass_dec,
+                        resolver,
                     )
             elif kw.arg in {"init", "eq"}:
                 if not (isinstance(kw.value, ast.Constant) and kw.value.value is True):
@@ -392,12 +419,32 @@ class Z3TypeRegistry:
                         f"@dataclass option '{kw.arg}' must be True",
                         file_path,
                         dataclass_dec,
+                        resolver,
                     )
-            elif kw.arg == "unsafe_hash":
+            elif kw.arg == "kw_only":
+                if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    raise _unsupported(
+                        "@dataclass option 'kw_only' must be False",
+                        file_path,
+                        dataclass_dec,
+                        resolver,
+                    )
+            elif kw.arg in {"repr", "order", "slots", "match_args"}:
+                if not (
+                    isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool)
+                ):
+                    raise _unsupported(
+                        f"@dataclass option '{kw.arg}' must be a boolean literal",
+                        file_path,
+                        dataclass_dec,
+                        resolver,
+                    )
+            else:
                 raise _unsupported(
-                    "@dataclass option 'unsafe_hash' is not supported",
+                    f"@dataclass option '{kw.arg}' is not supported",
                     file_path,
                     dataclass_dec,
+                    resolver,
                 )
 
         if not frozen_true:
@@ -405,6 +452,7 @@ class Z3TypeRegistry:
                 f"@dataclass '{cls.name}' must specify frozen=True",
                 file_path,
                 dataclass_dec,
+                resolver,
             )
         return True
 
@@ -413,6 +461,7 @@ class Z3TypeRegistry:
         symbol: ResolvedSymbol,
         qualname: str,
         cls: ast.ClassDef,
+        resolver: ProjectResolver,
         *,
         is_int_enum: bool,
     ) -> EnumType | IntEnumType:
@@ -433,6 +482,7 @@ class Z3TypeRegistry:
                     f"Unsupported statement in Enum '{cls.name}'",
                     file_path,
                     stmt,
+                    resolver,
                 )
             member_name = stmt.targets[0].id
             if member_name in seen_names:
@@ -440,6 +490,7 @@ class Z3TypeRegistry:
                     f"Duplicate Enum member '{member_name}' in '{cls.name}'",
                     file_path,
                     stmt,
+                    resolver,
                 )
             seen_names.add(member_name)
 
@@ -449,6 +500,7 @@ class Z3TypeRegistry:
                     f"Unsupported member value in Enum '{cls.name}.{member_name}'",
                     file_path,
                     stmt.value,
+                    resolver,
                 )
             if is_int_enum:
                 if not isinstance(val, int):
@@ -456,6 +508,7 @@ class Z3TypeRegistry:
                         f"IntEnum '{cls.name}.{member_name}' value must be an int",
                         file_path,
                         stmt.value,
+                        resolver,
                     )
                 int_members.append((member_name, val))
             else:
@@ -467,6 +520,7 @@ class Z3TypeRegistry:
                     f"Empty IntEnum '{cls.name}' is not supported",
                     file_path,
                     cls,
+                    resolver,
                 )
             return IntEnumType(
                 qualname=qualname,
@@ -480,6 +534,7 @@ class Z3TypeRegistry:
                 f"Empty Enum '{cls.name}' is not supported",
                 file_path,
                 cls,
+                resolver,
             )
         return EnumType(
             qualname=qualname,
@@ -506,17 +561,20 @@ class Z3TypeRegistry:
                         f"'__post_init__' is not supported on record '{cls.name}'",
                         file_path,
                         stmt,
+                        resolver,
                     )
                 raise _unsupported(
                     f"Custom method '{stmt.name}' is not supported on record '{cls.name}'",
                     file_path,
                     stmt,
+                    resolver,
                 )
             if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
                 raise _unsupported(
                     f"Unsupported statement in record '{cls.name}'",
                     file_path,
                     stmt,
+                    resolver,
                 )
             field_name = stmt.target.id
             if field_name in seen_names:
@@ -524,6 +582,7 @@ class Z3TypeRegistry:
                     f"Duplicate field '{field_name}' in record '{cls.name}'",
                     file_path,
                     stmt,
+                    resolver,
                 )
             seen_names.add(field_name)
             field_type = self.resolve_annotation(file_path, stmt.annotation, resolver)

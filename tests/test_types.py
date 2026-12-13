@@ -383,3 +383,79 @@ def test_aliased_enum_members_share_z3_constant_and_format_canonically(tmp_path:
     assert reg.format_model_value(s_sat.model(), success_expr, status_t) == "Status.OK"
 
 
+def test_type_diagnostics_emit_workspace_relative_posix_paths(tmp_path: Path) -> None:
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    laws = sub_dir / "laws.py"
+    laws.write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass(frozen=False)\n"
+        "class BadBox:\n"
+        "    x: int\n\n"
+        "def law_bad(x: float) -> None:\n"
+        "    assert x == x\n",
+        encoding="utf-8",
+    )
+    resolver = ProjectResolver([tmp_path])
+    reg = Z3TypeRegistry()
+    tree = resolver.parse_file(laws)
+
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
+    ann = fn.args.args[0].annotation
+    assert ann is not None
+    with pytest.raises(UnsupportedFeatureError) as exc_ann:
+        reg.resolve_annotation(laws, ann, resolver)
+    assert exc_ann.value.diagnostic.span.file == "sub/laws.py"
+    assert not Path(exc_ann.value.diagnostic.span.file).is_absolute()
+
+    bad_sym = resolver.resolve_name(laws, "BadBox")
+    assert bad_sym is not None
+    with pytest.raises(UnsupportedFeatureError) as exc_cls:
+        reg.resolve_class_type(bad_sym, resolver)
+    assert exc_cls.value.diagnostic.span.file == "sub/laws.py"
+
+
+def test_dataclass_kwargs_allowlist_accepts_benign_flags_and_rejects_kw_only_and_unknown(
+    tmp_path: Path,
+) -> None:
+    mod = tmp_path / "dc_opts.py"
+    mod.write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class Slotted:\n"
+        "    x: int\n\n"
+        "@dataclass(frozen=True, repr=False, order=True, match_args=False, kw_only=False)\n"
+        "class AllowedOpts:\n"
+        "    x: int\n\n"
+        "@dataclass(frozen=True, kw_only=True)\n"
+        "class KwOnly:\n"
+        "    x: int\n\n"
+        "@dataclass(frozen=True, unknown_flag=True)\n"
+        "class UnknownFlag:\n"
+        "    x: int\n\n"
+        "@dataclass(frozen=True, weakref_slot=True)\n"
+        "class WeakrefFlag:\n"
+        "    x: int\n\n"
+        "@dataclass(frozen=True, slots=1)\n"
+        "class NonBoolSlots:\n"
+        "    x: int\n",
+        encoding="utf-8",
+    )
+    resolver = ProjectResolver([tmp_path])
+    reg = Z3TypeRegistry()
+    resolver.parse_file(mod)
+
+    for ok_name in ("Slotted", "AllowedOpts"):
+        sym = resolver.resolve_name(mod, ok_name)
+        assert sym is not None
+        rec = reg.resolve_class_type(sym, resolver)
+        assert isinstance(rec, RecordType)
+
+    for bad_name in ("KwOnly", "UnknownFlag", "WeakrefFlag", "NonBoolSlots"):
+        sym = resolver.resolve_name(mod, bad_name)
+        assert sym is not None
+        with pytest.raises(UnsupportedFeatureError):
+            reg.resolve_class_type(sym, resolver)
+
+
+

@@ -120,6 +120,16 @@ def _extract_target_names(target: ast.expr) -> list[str]:
     return []
 
 
+def _extract_pattern_names(pattern: ast.pattern) -> list[str]:
+    names: list[str] = []
+    for sub in ast.walk(pattern):
+        if isinstance(sub, (ast.MatchAs, ast.MatchStar)) and sub.name is not None:
+            names.append(sub.name)
+        elif isinstance(sub, ast.MatchMapping) and sub.rest is not None:
+            names.append(sub.rest)
+    return names
+
+
 def _collect_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
     """Collect parameter and locally bound variable names inside a function body."""
     names: set[str] = set()
@@ -197,14 +207,21 @@ class ProjectResolver:
         self._modules: dict[Path, _ModuleIndex] = {}
         self._stdlib_cache: dict[tuple[str, str], ResolvedSymbol] = {}
 
-    def _display_path(self, file_path: Path) -> str:
-        resolved = file_path.resolve()
+    def display_path(self, file_path: Path) -> str:
+        """Return a workspace-relative POSIX path for ``file_path`` when under a project root."""
+        try:
+            resolved = file_path.resolve()
+        except OSError:
+            return file_path.as_posix()
         for root in sorted(self._roots, key=lambda p: len(p.parts), reverse=True):
             try:
                 return resolved.relative_to(root).as_posix()
             except ValueError:
                 continue
         return file_path.as_posix()
+
+    def _display_path(self, file_path: Path) -> str:
+        return self.display_path(file_path)
 
     def _package_root_for(self, file_path: Path) -> Path:
         cur = file_path.resolve().parent
@@ -290,6 +307,45 @@ class ProjectResolver:
                     SourceSpan(disp, getattr(node, "lineno", 1), getattr(node, "col_offset", 0)),
                 )
 
+        def _scan_module_named_exprs(node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    _scan_module_named_exprs(dec)
+                for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                    if arg.annotation is not None:
+                        _scan_module_named_exprs(arg.annotation)
+                if node.args.vararg is not None and node.args.vararg.annotation is not None:
+                    _scan_module_named_exprs(node.args.vararg.annotation)
+                if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+                    _scan_module_named_exprs(node.args.kwarg.annotation)
+                for default in node.args.defaults:
+                    _scan_module_named_exprs(default)
+                for kw_default in node.args.kw_defaults:
+                    if kw_default is not None:
+                        _scan_module_named_exprs(kw_default)
+                if node.returns is not None:
+                    _scan_module_named_exprs(node.returns)
+                return
+            if isinstance(node, ast.ClassDef):
+                for dec in node.decorator_list:
+                    _scan_module_named_exprs(dec)
+                for base in node.bases:
+                    _scan_module_named_exprs(base)
+                for kw in node.keywords:
+                    _scan_module_named_exprs(kw.value)
+                return
+            if isinstance(node, ast.Lambda):
+                for default in node.args.defaults:
+                    _scan_module_named_exprs(default)
+                for kw_default in node.args.kw_defaults:
+                    if kw_default is not None:
+                        _scan_module_named_exprs(kw_default)
+                return
+            if isinstance(node, ast.NamedExpr):
+                _record_def(node.target.id, SymbolKind.CONSTANT, node, conditional=True)
+            for child in ast.iter_child_nodes(node):
+                _scan_module_named_exprs(child)
+
         def _scan_control_flow(stmts: Sequence[ast.stmt]) -> None:
             for stmt in stmts:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -306,19 +362,36 @@ class ProjectResolver:
                 elif isinstance(stmt, ast.AugAssign):
                     for tname in _extract_target_names(stmt.target):
                         _record_def(tname, SymbolKind.CONSTANT, stmt, conditional=True)
-                elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                elif isinstance(stmt, ast.Delete):
+                    for target in stmt.targets:
+                        for tname in _extract_target_names(target):
+                            _record_def(tname, SymbolKind.CONSTANT, stmt, conditional=True)
+                elif isinstance(stmt, (ast.If, ast.While)):
+                    _scan_control_flow(stmt.body)
+                    _scan_control_flow(stmt.orelse)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    for tname in _extract_target_names(stmt.target):
+                        _record_def(tname, SymbolKind.CONSTANT, stmt, conditional=True)
                     _scan_control_flow(stmt.body)
                     _scan_control_flow(stmt.orelse)
                 elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            for tname in _extract_target_names(item.optional_vars):
+                                _record_def(tname, SymbolKind.CONSTANT, stmt, conditional=True)
                     _scan_control_flow(stmt.body)
                 elif isinstance(stmt, (ast.Try, ast.TryStar)):
                     _scan_control_flow(stmt.body)
                     for handler in stmt.handlers:
+                        if handler.name is not None:
+                            _record_def(handler.name, SymbolKind.CONSTANT, handler, conditional=True)
                         _scan_control_flow(handler.body)
                     _scan_control_flow(stmt.orelse)
                     _scan_control_flow(stmt.finalbody)
                 elif isinstance(stmt, ast.Match):
                     for case in stmt.cases:
+                        for pname in _extract_pattern_names(case.pattern):
+                            _record_def(pname, SymbolKind.CONSTANT, case.pattern, conditional=True)
                         _scan_control_flow(case.body)
 
         for stmt in tree.body:
@@ -408,6 +481,8 @@ class ProjectResolver:
                 ),
             ):
                 _scan_control_flow([stmt])
+
+            _scan_module_named_exprs(stmt)
 
         # Also flag symbols that are both imported and defined at module level
         for name, (kind, node) in definitions.items():

@@ -575,3 +575,59 @@ def test_missing_submodule_in_dotted_import_raises_operational_error(tmp_path: P
     )
     with pytest.raises(OperationalError):
         resolver.collect_law_slice(discover_laws_in_file(law_pkg_attr, tmp_path)[0])
+
+
+def test_resolver_rejects_module_level_control_flow_and_walrus_rebindings(
+    tmp_path: Path,
+) -> None:
+    cases = {
+        "for_rebind": "RATE = 10\nfor RATE in [1, 2]:\n    pass\n",
+        "with_rebind": "RATE = 10\nwith ctx() as RATE:\n    pass\n",
+        "except_rebind": "RATE = 10\ntry:\n    pass\nexcept Exception as RATE:\n    pass\n",
+        "walrus_if_rebind": "RATE = 10\nif (RATE := 20):\n    pass\n",
+        "match_as_rebind": "RATE = 10\nmatch 1:\n    case RATE:\n        pass\n",
+        "match_star_rebind": "RATE = 10\nmatch [1, 2]:\n    case [_, *RATE]:\n        pass\n",
+        "match_map_rebind": "RATE = 10\nmatch {'a': 1}:\n    case {'a': _, **RATE}:\n        pass\n",
+    }
+    for name, prefix in cases.items():
+        mod_path = tmp_path / f"mod_{name}.py"
+        mod_path.write_text(
+            f"{prefix}\n"
+            "def use_rate(x: int) -> int:\n"
+            "    return x + RATE\n",
+            encoding="utf-8",
+        )
+        law_path = tmp_path / f"laws_{name}.py"
+        law_path.write_text(
+            f"from mod_{name} import use_rate\n"
+            "def law_check(x: int) -> None:\n"
+            "    assert use_rate(x) >= x\n",
+            encoding="utf-8",
+        )
+        resolver = ProjectResolver([tmp_path])
+        law_item = discover_laws_in_file(law_path, tmp_path)[0]
+        with pytest.raises(UnsupportedFeatureError):
+            resolver.collect_law_slice(law_item)
+
+    # A walrus binding inside a function body is local and must not taint module RATE
+    ok_mod = tmp_path / "mod_local_walrus_ok.py"
+    ok_mod.write_text(
+        "RATE = 10\n\n"
+        "def other(x: int) -> int:\n"
+        "    if (RATE := x) > 0:\n"
+        "        return RATE\n"
+        "    return 0\n\n"
+        "def use_rate(x: int) -> int:\n"
+        "    return x + RATE\n",
+        encoding="utf-8",
+    )
+    ok_law = tmp_path / "laws_local_walrus_ok.py"
+    ok_law.write_text(
+        "from mod_local_walrus_ok import use_rate\n"
+        "def law_ok(x: int) -> None:\n"
+        "    assert use_rate(x) == x + 10\n",
+        encoding="utf-8",
+    )
+    resolver_ok = ProjectResolver([tmp_path])
+    sliced = resolver_ok.collect_law_slice(discover_laws_in_file(ok_law, tmp_path)[0])
+    assert ("RATE", SymbolKind.CONSTANT) in [(s.name, s.kind) for s in sliced.dependencies]
