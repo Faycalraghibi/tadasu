@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.tadasu_cache/
+dist/
+build/
+*.egg-info/
+docs/_build/
+.superpowers/

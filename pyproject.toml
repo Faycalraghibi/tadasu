@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tadasu"
+version = "0.1.0"
+description = "Pure-Python AST-to-Z3 symbolic verification for Python laws"
+requires-python = ">=3.11"
+dependencies = [
+    "z3-solver>=4.13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.10",
+]
+docs = [
+    "sphinx>=8.0",
+    "furo>=2024.8.6",
+    "sphinx-copybutton>=0.5.2",
+]
+
+[project.scripts]
+tadasu = "tadasu.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tadasu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+packages = ["tadasu"]
