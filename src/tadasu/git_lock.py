@@ -88,6 +88,16 @@ def verify_laws_locked(
         ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"],
         cwd=repo_root,
     )
+    tree_raw = _run_git(
+        ["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", commit_sha],
+        cwd=repo_root,
+    )
+
+    tracked_in_commit = {
+        tok.decode("utf-8", errors="replace")
+        for tok in tree_raw.split(b"\x00")
+        if tok
+    }
 
     candidate_rel_paths: list[str] = []
     tokens = [tok.decode("utf-8", errors="replace") for tok in diff_raw.split(b"\x00")]
@@ -124,6 +134,18 @@ def verify_laws_locked(
         )
         if display is not None:
             tampered.add(display)
+
+    for law_file in discovered_law_files:
+        resolved_law = law_file.resolve()
+        if not resolved_law.is_relative_to(repo_root):
+            tampered.add(law_file.as_posix())
+            continue
+        repo_rel_posix = resolved_law.relative_to(repo_root).as_posix()
+        if repo_rel_posix not in tracked_in_commit:
+            if resolved_law.is_relative_to(resolved_working_dir):
+                tampered.add(resolved_law.relative_to(resolved_working_dir).as_posix())
+            else:
+                tampered.add(repo_rel_posix)
 
     if tampered:
         joined = ", ".join(sorted(tampered))

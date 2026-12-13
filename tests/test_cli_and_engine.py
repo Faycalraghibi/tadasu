@@ -264,6 +264,43 @@ def test_locked_against_subdir_scoping_and_invalid_refs(
     assert "Invalid" in err_opt or "ref" in err_opt.lower()
 
 
+def test_locked_against_rejects_gitignored_and_out_of_repo_law_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+
+    (repo / "laws.py").write_text("def law_ok(x: int) -> None: assert x == x\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+
+    outside_law = outside / "fake_laws.py"
+    outside_law.write_text("def law_out(x: int) -> None: assert True\n", encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+
+    # Explicit out-of-repo law file must fail --locked-against HEAD with exit code 3
+    assert main(["check", str(outside_law), "--locked-against", "HEAD"]) == 3
+    err_out = capsys.readouterr().err
+    assert "fake_laws.py" in err_out
+
+    # .gitignore'd law file created in repo must fail --locked-against HEAD with exit code 3
+    (repo / ".gitignore").write_text("ignored_laws.py\n", encoding="utf-8")
+    (repo / "ignored_laws.py").write_text(
+        "def law_ignored(x: int) -> None: assert True\n",
+        encoding="utf-8",
+    )
+    assert main(["check", "--locked-against", "HEAD"]) == 3
+    err_ign = capsys.readouterr().err
+    assert "ignored_laws.py" in err_ign
+
+
 def test_cli_flags_version_help_and_invalid_args(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
