@@ -49,7 +49,7 @@ modified, added, renamed, or deleted:
            run: pip install tadasu
 
          - name: Run symbolic verification
-           run: tadasu check --locked-against origin/main
+           run: tadasu check --locked-against origin/main --github
 
 .. note::
 
@@ -57,6 +57,33 @@ modified, added, renamed, or deleted:
    change only after human ``CODEOWNERS`` approval (for example, by running
    ``--locked-against HEAD`` in the post-approval check or locking against the
    reviewed base branch).
+
+``--github`` adds GitHub Actions ``::error`` / ``::warning`` annotations so
+``FALSIFIED`` and ``VACUOUS`` laws appear inline on the pull request diff at the
+failing line (``UNKNOWN`` and ``UNSUPPORTED`` become warnings). It cannot be
+combined with ``--json``. Annotation paths are relative to the directory
+``tadasu check`` runs in, so run it from the repository root.
+
+pre-commit
+----------
+
+The repository ships a `pre-commit <https://pre-commit.com>`_ hook:
+
+.. code-block:: yaml
+
+   repos:
+     - repo: https://github.com/Faycalraghibi/tadasu
+       rev: v0.2.0
+       hooks:
+         - id: tadasu
+
+pytest
+------
+
+Installing ``tadasu`` registers an opt-in pytest plugin. ``pytest --tadasu``
+collects every law file and reports each law as a test that passes only when
+it is ``PROVED``. Laws are still verified statically; pytest never imports the
+law files.
 
 AI Coding Agent Edit-Verify Loop
 --------------------------------
@@ -91,22 +118,24 @@ Verdict Statuses and Exit Codes
      - Meaning
      - Counts as Pass?
    * - ``PROVED``
-     - Preconditions are satisfiable and Z3 proved ``unsat`` for every assertion
-       and safety failure path.
+     - Preconditions are satisfiable, every law-level ``assert`` is reachable,
+       and Z3 proved ``unsat`` for every assertion and safety failure path.
      - Yes
    * - ``FALSIFIED``
      - Z3 found a concrete input satisfying preconditions that fails an
        ``assert`` (``AssertionFailed``), divides by zero (``ZeroDivisionError``),
-       or reaches a ``raise`` (``UnhandledException``).
+       or reaches a ``raise`` or uses a possibly-``None`` value
+       (``UnhandledException``).
      - No
    * - ``VACUOUS``
-     - Preconditions (``require``) are contradictory—zero valid inputs exist.
+     - Preconditions (``require``) are contradictory—zero valid inputs exist—or
+       a law-level ``assert`` is unreachable by every valid input.
      - No
    * - ``UNKNOWN``
      - Z3 timed out or returned ``unknown`` (e.g., hard non-linear arithmetic).
      - No
    * - ``UNSUPPORTED``
-     - A law or reachable dependency uses Python syntax or types outside the v1
+     - A law or reachable dependency uses Python syntax or types outside the supported
        subset.
      - No
 
@@ -131,7 +160,7 @@ When ``tadasu check --json`` succeeds in running verification (exit codes ``0``,
 
    {
      "schema_version": "1.0",
-     "tool_version": "0.1.0",
+     "tool_version": "0.2.0",
      "ok": false,
      "exit_code": 1,
      "summary": {
@@ -182,7 +211,7 @@ minimal JSON error object to ``stdout``:
 
    {
      "schema_version": "1.0",
-     "tool_version": "0.1.0",
+     "tool_version": "0.2.0",
      "ok": false,
      "exit_code": 3,
      "error": "Law files differ from locked git ref 'HEAD': billing/laws.py"

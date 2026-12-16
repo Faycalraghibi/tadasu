@@ -155,8 +155,8 @@ subsequent run with no code changes, **every** law hits the Merkle cache under
 
 .. code-block:: text
 
-   PROVED      billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:7) (0.4ms) [cached]
-   PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) (0.3ms) [cached]
+   PROVED      billing/laws.py::law_total_conservation_and_bounds (billing/laws.py:7) [cached] (0.4ms)
+   PROVED      billing/laws.py::law_free_tier_never_discounted (billing/laws.py:20) [cached] (0.3ms)
    Summary: 2 total | 2 proved | 0 falsified | 0 vacuous | 0 unknown | 0 unsupported | 2 cached (0.7ms)
 
 6. Cache Controls

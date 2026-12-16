@@ -21,7 +21,7 @@ from tadasu.models import (
 )
 from tadasu.resolver import LawSlice, ResolvedSymbol, SymbolKind
 
-CACHE_SCHEMA_VERSION = "1"
+CACHE_SCHEMA_VERSION = "2"
 
 _PERSISTABLE_VERDICTS: frozenset[Verdict] = frozenset(
     {
@@ -287,6 +287,31 @@ def _hash_symbol(
     )
 
 
+def _positions(node: ast.AST) -> list[tuple[int, int]]:
+    return [
+        (sub.lineno, sub.col_offset)
+        for sub in ast.walk(node)
+        if isinstance(sub, (ast.stmt, ast.expr))
+    ]
+
+
+def compute_slice_positions_digest(law_slice: LawSlice) -> str:
+    """Digest of every source location in the slice (and the law's file).
+
+    Kept out of the cache key so formatting-only edits still hit for span-free
+    verdicts; results that carry spans are only reused when this digest matches.
+    """
+    return _sha256_json(
+        [
+            [law_slice.law.rel_file, _positions(law_slice.law_node)],
+            *[
+                [symbol.module_name, symbol.name, _positions(symbol.node)]
+                for symbol in law_slice.dependencies
+            ],
+        ]
+    )
+
+
 def compute_slice_merkle_key(
     law_slice: LawSlice,
     *,
@@ -411,8 +436,19 @@ class VerdictCache:
             raise ValueError(f"Invalid cache key: {key!r}")
         return self._cache_dir / f"v{CACHE_SCHEMA_VERSION}" / key[:2] / f"{key}.json"
 
-    def get(self, key: str, law_id: str, file: str, line: int) -> LawResult | None:
-        """Return a cached ``LawResult`` updated to the current law location, or ``None``."""
+    def get(
+        self,
+        key: str,
+        law_id: str,
+        file: str,
+        line: int,
+        positions: str | None = None,
+    ) -> LawResult | None:
+        """Return a cached ``LawResult`` updated to the current law location, or ``None``.
+
+        A result carrying failure/diagnostic spans is only reused when ``positions``
+        matches the digest stored with it, so reported lines are never stale.
+        """
         if not self._enabled:
             return None
         entry_path = self._entry_path(key)
@@ -456,6 +492,13 @@ class VerdictCache:
             if diagnostic is None:
                 return None
 
+        if (
+            (failure is not None or diagnostic is not None)
+            and positions is not None
+            and payload.get("positions") != positions
+        ):
+            return None
+
         return LawResult(
             law_id=law_id,
             file=file,
@@ -467,7 +510,7 @@ class VerdictCache:
             diagnostic=diagnostic,
         )
 
-    def put(self, key: str, result: LawResult) -> None:
+    def put(self, key: str, result: LawResult, positions: str | None = None) -> None:
         """Persist ``result`` atomically if enabled and verdict is cacheable."""
         if not self._enabled or result.status not in _PERSISTABLE_VERDICTS:
             return
@@ -476,6 +519,7 @@ class VerdictCache:
         entry_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "schema_version": CACHE_SCHEMA_VERSION,
+            "positions": positions,
             "status": result.status.value,
             "duration_ms": result.duration_ms,
             "failure": _serialize_failure(result.failure) if result.failure is not None else None,
@@ -503,27 +547,32 @@ class VerdictCache:
             raise
 
     def clear(self) -> int:
-        """Delete all cached entries under ``cache_dir / v{CACHE_SCHEMA_VERSION}``."""
-        version_dir = self._cache_dir / f"v{CACHE_SCHEMA_VERSION}"
-        if not version_dir.is_dir():
+        """Delete cached entries of every schema version (``cache_dir / v*``)."""
+        if not self._cache_dir.is_dir():
             return 0
-
         removed = 0
-        for path in list(version_dir.rglob("*.json")):
-            if path.is_file():
-                path.unlink()
-                removed += 1
-
-        for subdir in sorted(version_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            if subdir.is_dir():
-                try:
-                    subdir.rmdir()
-                except OSError:
-                    pass
-        try:
-            version_dir.rmdir()
-        except OSError:
-            pass
+        for version_dir in self._cache_dir.glob("v*"):
+            # Only touch tadasu's own layout (v<N>/<2 chars>/<key>.json): cache_dir may be shared.
+            if not version_dir.is_dir() or not version_dir.name[1:].isdigit():
+                continue
+            for path in list(version_dir.glob("*/*.json")):
+                if (
+                    path.is_file()
+                    and _SAFE_KEY_RE.fullmatch(path.stem)
+                    and path.parent.name == path.stem[:2]
+                ):
+                    path.unlink()
+                    removed += 1
+            for subdir in version_dir.iterdir():
+                if subdir.is_dir():
+                    try:
+                        subdir.rmdir()  # only succeeds when empty
+                    except OSError:
+                        pass
+            try:
+                version_dir.rmdir()
+            except OSError:
+                pass
         return removed
 
 
@@ -532,4 +581,5 @@ __all__ = [
     "VerdictCache",
     "canonicalize_ast",
     "compute_slice_merkle_key",
+    "compute_slice_positions_digest",
 ]

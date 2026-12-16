@@ -69,6 +69,73 @@ def _print_human_report(report: CheckReport) -> None:
     )
 
 
+def _escape_gh(value: str, *, prop: bool = False) -> str:
+    value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return value.replace(":", "%3A").replace(",", "%2C") if prop else value
+
+
+def _print_github_annotations(report: CheckReport) -> None:
+    """Emit GitHub Actions workflow commands so failing laws show inline on PRs."""
+    for result in report.results:
+        if result.status == Verdict.PROVED:
+            continue
+        level = "error" if result.status in (Verdict.FALSIFIED, Verdict.VACUOUS) else "warning"
+        file, line = result.file, result.line
+        if result.failure is not None:
+            file, line = result.failure.span.file, result.failure.span.line
+            args = ", ".join(f"{k} = {v}" for k, v in result.failure.counterexample.items())
+            message = f"{result.failure.kind.value}: {result.failure.expression}"
+            if args:
+                message += f" (counterexample: {args})"
+        elif result.diagnostic is not None:
+            file, line = result.diagnostic.span.file, result.diagnostic.span.line
+            message = result.diagnostic.message
+        else:
+            message = result.status.value
+        title = f"{result.status.value} {result.law_id}"
+        print(
+            f"::{level} file={_escape_gh(file, prop=True)},line={line},"
+            f"title={_escape_gh(title, prop=True)}::{_escape_gh(message)}"
+        )
+
+
+_INIT_TEMPLATE = '''"""Human-owned invariants verified by `tadasu check`. Keep this file locked."""
+
+from tadasu import law, require
+
+
+def clamp(value: int, lo: int, hi: int) -> int:
+    # Replace with an import of your own pure function, e.g. `from app.pricing import clamp`.
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value
+
+
+@law
+def law_clamp_stays_in_bounds(value: int, lo: int, hi: int) -> None:
+    require(lo <= hi)
+    assert lo <= clamp(value, lo, hi) <= hi
+'''
+
+
+def _handle_init(args: argparse.Namespace) -> int:
+    target: Path = args.directory / "laws.py"
+    try:
+        args.directory.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8") as fh:  # "x": never overwrite, even racing
+            fh.write(_INIT_TEMPLATE)
+    except FileExistsError:
+        print(f"Error: {target} already exists; not overwriting it.", file=sys.stderr)
+        return 3
+    except OSError as exc:
+        print(f"Error: cannot write {target}: {exc}", file=sys.stderr)
+        return 3
+    print(f"Created {target}. Run 'tadasu check' to verify it.")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tadasu",
@@ -98,10 +165,16 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Optional law files or directories to verify (defaults to current directory)",
     )
-    check_parser.add_argument(
+    output_group = check_parser.add_mutually_exclusive_group()
+    output_group.add_argument(
         "--json",
         action="store_true",
         help="Emit verification report as JSON",
+    )
+    output_group.add_argument(
+        "--github",
+        action="store_true",
+        help="Also emit GitHub Actions ::error/::warning annotations for non-PROVED laws",
     )
     check_parser.add_argument(
         "--timeout-ms",
@@ -137,6 +210,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Additional module resolution root (repeatable)",
     )
 
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Create a starter laws.py (never overwrites an existing file)",
+    )
+    init_parser.add_argument(
+        "directory",
+        nargs="?",
+        type=Path,
+        default=Path("."),
+        help="Directory to create laws.py in (default: current directory)",
+    )
+
     clear_parser = subparsers.add_parser(
         "cache-clear",
         help="Delete persisted verdict cache entries",
@@ -168,6 +253,8 @@ def _handle_check(args: argparse.Namespace) -> int:
         )
     except OperationalError as exc:
         print(f"Error: {exc.message}", file=sys.stderr)
+        if args.github:
+            print(f"::error title=tadasu::{_escape_gh(exc.message)}")
         if args.json:
             payload = {
                 "schema_version": SCHEMA_VERSION,
@@ -183,6 +270,8 @@ def _handle_check(args: argparse.Namespace) -> int:
         print(json.dumps(report.to_json_dict(), indent=2))
     else:
         _print_human_report(report)
+        if args.github:
+            _print_github_annotations(report)
     return report.exit_code
 
 
@@ -230,6 +319,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _handle_check(args)
     if args.command == "cache-clear":
         return _handle_cache_clear(args)
+    if args.command == "init":
+        return _handle_init(args)
     return 3
 
 

@@ -12,7 +12,7 @@ from typing import Literal as TypingLiteral, TypeAlias
 import z3
 
 from tadasu.models import Diagnostic, SourceSpan, UnsupportedFeatureError
-from tadasu.resolver import ProjectResolver, ResolvedSymbol, SymbolKind
+from tadasu.resolver import ProjectResolver, ResolvedSymbol, SymbolKind, parse_forward_ref
 
 _REGISTRY_COUNTER = itertools.count(1)
 
@@ -66,17 +66,81 @@ class RecordField:
 
 @dataclass(frozen=True, slots=True)
 class RecordType:
-    """Immutable product type (frozen dataclass or NamedTuple) backed by Z3 ``Datatype``."""
+    """Immutable product type (frozen dataclass or NamedTuple) backed by Z3 ``Datatype``.
+
+    ``methods`` and ``properties`` hold pure instance methods (``def m(self, ...)``)
+    and ``@property`` getters, inlined at call sites like helper functions.
+    """
 
     qualname: str
     module_name: str
     name: str
     fields: tuple[RecordField, ...]
+    methods: tuple[tuple[str, ast.FunctionDef], ...] = ()
+    properties: tuple[tuple[str, ast.FunctionDef], ...] = ()
+    match_args: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class NoneType:
+    """Type of the ``None`` literal; only usable where an ``Optional`` is expected."""
+
+
+@dataclass(frozen=True, slots=True)
+class OptionalType:
+    """``Optional[T]`` / ``T | None`` backed by a two-constructor Z3 ``Datatype``."""
+
+    inner: TadasuType
+
+
+@dataclass(frozen=True, slots=True)
+class TupleType:
+    """Fixed-size heterogeneous ``tuple[T1, ..., Tn]`` backed by a Z3 ``Datatype``."""
+
+    elems: tuple[TadasuType, ...]
 
 
 TadasuType: TypeAlias = (
-    IntType | BoolType | EnumType | IntEnumType | LiteralType | RecordType
+    IntType
+    | BoolType
+    | EnumType
+    | IntEnumType
+    | LiteralType
+    | RecordType
+    | NoneType
+    | OptionalType
+    | TupleType
 )
+
+
+def _type_key(typ: TadasuType) -> str:
+    """Stable structural key used to cache Z3 sorts of structural types."""
+    if isinstance(typ, (EnumType, IntEnumType, RecordType)):
+        return f"{type(typ).__name__}:{typ.qualname}"
+    if isinstance(typ, LiteralType):
+        return f"Literal:{typ.kind}:{sorted(repr(v) for v in typ.values)}"
+    if isinstance(typ, OptionalType):
+        return f"Optional[{_type_key(typ.inner)}]"
+    if isinstance(typ, TupleType):
+        return f"tuple[{','.join(_type_key(e) for e in typ.elems)}]"
+    return type(typ).__name__
+
+
+def type_display(typ: TadasuType) -> str:
+    """Python-style rendering of a type for diagnostics."""
+    if isinstance(typ, IntType):
+        return "int"
+    if isinstance(typ, BoolType):
+        return "bool"
+    if isinstance(typ, NoneType):
+        return "None"
+    if isinstance(typ, (EnumType, IntEnumType, RecordType)):
+        return typ.name
+    if isinstance(typ, LiteralType):
+        return f"Literal[{', '.join(repr(v) for v in typ.values)}]"
+    if isinstance(typ, OptionalType):
+        return f"{type_display(typ.inner)} | None"
+    return f"tuple[{', '.join(type_display(e) for e in typ.elems)}]"
 
 
 def _span(file_path: Path, node: ast.AST, resolver: ProjectResolver) -> SourceSpan:
@@ -161,6 +225,7 @@ class Z3TypeRegistry:
             tuple[str, ...], tuple[z3.SortRef, dict[str, z3.ExprRef]]
         ] = {}
         self._record_sorts: dict[str, z3.DatatypeSortRef] = {}
+        self._structural_sorts: dict[str, z3.DatatypeSortRef] = {}
 
     def resolve_annotation(
         self,
@@ -184,6 +249,13 @@ class Z3TypeRegistry:
                 return IntType()
             if node.id == "bool":
                 return BoolType()
+            if node.id == "tuple":
+                raise _unsupported(
+                    "Bare 'tuple' annotation is not supported; use tuple[T1, ..., Tn]",
+                    file_path,
+                    node,
+                    resolver,
+                )
             raise _unsupported(
                 f"Unsupported type annotation '{node.id}'",
                 file_path,
@@ -202,8 +274,40 @@ class Z3TypeRegistry:
                 resolver,
             )
 
+        if isinstance(node, ast.Constant) and node.value is None:
+            return NoneType()
+
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return self.resolve_annotation(
+                file_path, parse_forward_ref(node, resolver.display_path(file_path)), resolver
+            )
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            left = self.resolve_annotation(file_path, node.left, resolver)
+            right = self.resolve_annotation(file_path, node.right, resolver)
+            return self._optional_of(left, right, file_path, node, resolver)
+
         if isinstance(node, ast.Subscript):
             base_sym = _resolve_expr_symbol(file_path, node.value, resolver)
+            if _is_stdlib_symbol(base_sym, "typing", "Optional"):
+                inner = self.resolve_annotation(file_path, node.slice, resolver)
+                return self._optional_of(inner, NoneType(), file_path, node, resolver)
+            if (
+                base_sym is None
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "tuple"
+            ):
+                elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+                if any(isinstance(e, ast.Constant) and e.value is Ellipsis for e in elts):
+                    raise _unsupported(
+                        "Variable-length tuple[T, ...] is not supported; use a fixed arity",
+                        file_path,
+                        node,
+                        resolver,
+                    )
+                return TupleType(
+                    tuple(self.resolve_annotation(file_path, e, resolver) for e in elts)
+                )
             if not _is_stdlib_symbol(base_sym, "typing", "Literal"):
                 raise _unsupported(
                     f"Unsupported type annotation '{ast.unparse(node)}'",
@@ -215,6 +319,25 @@ class Z3TypeRegistry:
 
         raise _unsupported(
             f"Unsupported type annotation '{ast.unparse(node)}'",
+            file_path,
+            node,
+            resolver,
+        )
+
+    def _optional_of(
+        self,
+        left: TadasuType,
+        right: TadasuType,
+        file_path: Path,
+        node: ast.AST,
+        resolver: ProjectResolver,
+    ) -> OptionalType:
+        if isinstance(right, NoneType) and not isinstance(left, (NoneType, OptionalType)):
+            return OptionalType(left)
+        if isinstance(left, NoneType) and not isinstance(right, (NoneType, OptionalType)):
+            return OptionalType(right)
+        raise _unsupported(
+            f"Unsupported union annotation '{ast.unparse(node)}'; only 'T | None' and Optional[T] are supported",
             file_path,
             node,
             resolver,
@@ -321,21 +444,33 @@ class Z3TypeRegistry:
             if _is_stdlib_symbol(base_sym, "enum", "IntEnum"):
                 return self._parse_enum_class(symbol, qualname, cls, resolver, is_int_enum=True)
             if _is_stdlib_symbol(base_sym, "typing", "NamedTuple"):
-                fields = self._parse_record_fields(file_path, cls, resolver)
+                fields, methods, props = self._parse_record_body(file_path, cls, resolver)
                 return RecordType(
                     qualname=qualname,
                     module_name=symbol.module_name,
                     name=symbol.name,
                     fields=fields,
+                    methods=methods,
+                    properties=props,
                 )
 
         if self._validate_frozen_dataclass_header(file_path, cls, resolver):
-            fields = self._parse_record_fields(file_path, cls, resolver)
+            fields, methods, props = self._parse_record_body(file_path, cls, resolver)
+            dec = cls.decorator_list[0]
+            match_args = not any(
+                kw.arg == "match_args"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is False
+                for kw in (dec.keywords if isinstance(dec, ast.Call) else [])
+            )
             return RecordType(
                 qualname=qualname,
                 module_name=symbol.module_name,
                 name=symbol.name,
                 fields=fields,
+                methods=methods,
+                properties=props,
+                match_args=match_args,
             )
 
         raise _unsupported(
@@ -543,32 +678,75 @@ class Z3TypeRegistry:
             members=tuple(enum_members),
         )
 
-    def _parse_record_fields(
+    def _parse_record_body(
         self,
         file_path: Path,
         cls: ast.ClassDef,
         resolver: ProjectResolver,
-    ) -> tuple[RecordField, ...]:
+    ) -> tuple[
+        tuple[RecordField, ...],
+        tuple[tuple[str, ast.FunctionDef], ...],
+        tuple[tuple[str, ast.FunctionDef], ...],
+    ]:
         fields: list[RecordField] = []
+        methods: list[tuple[str, ast.FunctionDef]] = []
+        props: list[tuple[str, ast.FunctionDef]] = []
         seen_names: set[str] = set()
 
         for stmt in cls.body:
             if _is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
                 continue
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if stmt.name == "__post_init__":
-                    raise _unsupported(
-                        f"'__post_init__' is not supported on record '{cls.name}'",
-                        file_path,
-                        stmt,
-                        resolver,
-                    )
+            if isinstance(stmt, ast.AsyncFunctionDef):
                 raise _unsupported(
-                    f"Custom method '{stmt.name}' is not supported on record '{cls.name}'",
+                    f"async method '{stmt.name}' is not supported on record '{cls.name}'",
                     file_path,
                     stmt,
                     resolver,
                 )
+            if isinstance(stmt, ast.FunctionDef):
+                if stmt.name.startswith("__") and stmt.name.endswith("__"):
+                    # Dunders (__eq__, __add__, __post_init__, ...) change semantics we model structurally.
+                    raise _unsupported(
+                        f"Special method '{stmt.name}' is not supported on record '{cls.name}'",
+                        file_path,
+                        stmt,
+                        resolver,
+                    )
+                if stmt.name in seen_names:
+                    raise _unsupported(
+                        f"Duplicate member '{stmt.name}' in record '{cls.name}'",
+                        file_path,
+                        stmt,
+                        resolver,
+                    )
+                seen_names.add(stmt.name)
+                is_property = (
+                    len(stmt.decorator_list) == 1
+                    and isinstance(stmt.decorator_list[0], ast.Name)
+                    and stmt.decorator_list[0].id == "property"
+                    and resolver.resolve_name(file_path, "property") is None
+                )
+                if stmt.decorator_list and not is_property:
+                    # e.g. @staticmethod / @classmethod: harmless unless called, and calls
+                    # to members not registered here are reported as unsupported.
+                    continue
+                pos = [*stmt.args.posonlyargs, *stmt.args.args]
+                if not pos:
+                    raise _unsupported(
+                        f"Method '{cls.name}.{stmt.name}' must take 'self' as its first parameter",
+                        file_path,
+                        stmt,
+                        resolver,
+                    )
+                if is_property and (len(pos) != 1 or stmt.args.kwonlyargs):
+                    raise _unsupported(
+                        f"Property '{cls.name}.{stmt.name}' must take only 'self'",
+                        file_path,
+                        stmt,
+                        resolver,
+                    )
+                (props if is_property else methods).append((stmt.name, stmt))
+                continue
             if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
                 raise _unsupported(
                     f"Unsupported statement in record '{cls.name}'",
@@ -588,7 +766,7 @@ class Z3TypeRegistry:
             field_type = self.resolve_annotation(file_path, stmt.annotation, resolver)
             fields.append(RecordField(name=field_name, typ=field_type, default_expr=stmt.value))
 
-        return tuple(fields)
+        return tuple(fields), tuple(methods), tuple(props)
 
     def _ensure_enum_sort(
         self,
@@ -663,8 +841,84 @@ class Z3TypeRegistry:
         self._record_sorts[typ.qualname] = datatype_sort
         return datatype_sort
 
+    def _ensure_structural_sort(self, typ: OptionalType | TupleType) -> z3.DatatypeSortRef:
+        key = _type_key(typ)
+        cached = self._structural_sorts.get(key)
+        if cached is not None:
+            return cached
+        # Child sorts first: nested structural types must get their own, distinct names.
+        child_sorts = (
+            [self.z3_sort(typ.inner)]
+            if isinstance(typ, OptionalType)
+            else [self.z3_sort(elem) for elem in typ.elems]
+        )
+        cached = self._structural_sorts.get(key)
+        if cached is not None:
+            return cached
+        prefix = f"__tadasu_{self._id}_st_{len(self._structural_sorts)}"
+        dt = z3.Datatype(prefix)
+        if isinstance(typ, OptionalType):
+            dt.declare(f"{prefix}_none")
+            dt.declare(f"{prefix}_some", (f"{prefix}_val", child_sorts[0]))
+        else:
+            dt.declare(
+                f"{prefix}_mk",
+                *[(f"{prefix}_{i}", sort) for i, sort in enumerate(child_sorts)],
+            )
+        sort = dt.create()
+        self._structural_sorts[key] = sort
+        return sort
+
+    def none_value(self, typ: OptionalType) -> z3.ExprRef:
+        """Return the Z3 ``None`` constant of ``typ``."""
+        return self._ensure_structural_sort(typ).constructor(0)()
+
+    def some_value(self, typ: OptionalType, inner: z3.ExprRef) -> z3.ExprRef:
+        """Wrap ``inner`` (already of ``typ.inner``'s sort) as a present optional value."""
+        return self._ensure_structural_sort(typ).constructor(1)(inner)
+
+    def is_none(self, typ: OptionalType, expr: z3.ExprRef) -> z3.BoolRef:
+        """Return the Z3 predicate ``expr is None``."""
+        return self._ensure_structural_sort(typ).recognizer(0)(expr)
+
+    def unwrap(self, typ: OptionalType, expr: z3.ExprRef) -> z3.ExprRef:
+        """Project the payload of a present optional (unspecified when ``None``)."""
+        return self._ensure_structural_sort(typ).accessor(1, 0)(expr)
+
+    def construct_tuple(self, typ: TupleType, elems: Sequence[z3.ExprRef]) -> z3.ExprRef:
+        """Construct a Z3 tuple value from per-element expressions."""
+        return self._ensure_structural_sort(typ).constructor(0)(*elems)
+
+    def tuple_item(self, typ: TupleType, expr: z3.ExprRef, index: int) -> z3.ExprRef:
+        """Project element ``index`` (non-negative) of a tuple expression."""
+        return self._ensure_structural_sort(typ).accessor(0, index)(expr)
+
+    def int_leaves(self, expr: z3.ExprRef, typ: TadasuType) -> list[z3.ArithRef]:
+        """Return every unbounded integer component of a value of type ``typ``."""
+        if isinstance(typ, IntType):
+            return [expr]
+        if isinstance(typ, RecordType):
+            return [
+                leaf
+                for f in typ.fields
+                for leaf in self.int_leaves(self.project_record_field(typ, expr, f.name), f.typ)
+            ]
+        if isinstance(typ, TupleType):
+            return [
+                leaf
+                for i, elem in enumerate(typ.elems)
+                for leaf in self.int_leaves(self.tuple_item(typ, expr, i), elem)
+            ]
+        if isinstance(typ, OptionalType):
+            return self.int_leaves(self.unwrap(typ, expr), typ.inner)
+        return []
+
     def z3_sort(self, typ: TadasuType) -> z3.SortRef:
         """Return the cached Z3 sort corresponding to ``typ``."""
+        if isinstance(typ, (OptionalType, TupleType)):
+            return self._ensure_structural_sort(typ)
+        if isinstance(typ, NoneType):
+            return z3.BoolSort()
         if isinstance(typ, IntType):
             return z3.IntSort()
         if isinstance(typ, BoolType):
@@ -701,6 +955,19 @@ class Z3TypeRegistry:
                 proj = self.project_record_field(typ, expr, field.name)
                 constraints.extend(self._domain_constraints(proj, field.typ))
             return constraints
+        if isinstance(typ, TupleType):
+            return [
+                c
+                for i, elem in enumerate(typ.elems)
+                for c in self._domain_constraints(self.tuple_item(typ, expr, i), elem)
+            ]
+        if isinstance(typ, OptionalType):
+            inner = self._domain_constraints(self.unwrap(typ, expr), typ.inner)
+            if not inner:
+                return []
+            return [z3.Implies(z3.Not(self.is_none(typ, expr)), z3.And(*inner))]
+        if isinstance(typ, NoneType):
+            return [expr == z3.BoolVal(False)]
         return []
 
     def fresh_var(self, name: str, typ: TadasuType) -> tuple[z3.ExprRef, list[z3.BoolRef]]:
@@ -760,6 +1027,18 @@ class Z3TypeRegistry:
         typ: TadasuType,
     ) -> str:
         """Evaluate ``expr`` under ``model`` and render it as a Python expression string."""
+        if isinstance(typ, NoneType):
+            return "None"
+        if isinstance(typ, OptionalType):
+            if z3.is_true(model.eval(self.is_none(typ, expr), model_completion=True)):
+                return "None"
+            return self.format_model_value(model, self.unwrap(typ, expr), typ.inner)
+        if isinstance(typ, TupleType):
+            items = [
+                self.format_model_value(model, self.tuple_item(typ, expr, i), elem)
+                for i, elem in enumerate(typ.elems)
+            ]
+            return f"({items[0]},)" if len(items) == 1 else f"({', '.join(items)})"
         if isinstance(typ, RecordType):
             parts = [
                 f"{field.name}={self.format_model_value(model, self.project_record_field(typ, expr, field.name), field.typ)}"
@@ -820,8 +1099,12 @@ __all__ = [
     "IntEnumType",
     "IntType",
     "LiteralType",
+    "NoneType",
+    "OptionalType",
     "RecordField",
     "RecordType",
     "TadasuType",
+    "TupleType",
     "Z3TypeRegistry",
+    "type_display",
 ]

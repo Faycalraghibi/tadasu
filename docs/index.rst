@@ -58,7 +58,7 @@ Each ``tadasu check`` invocation runs a six-stage pipeline:
    5. SSA Lowering     (path-guarded Z3 constraints + Python // and % witnesses)
         │
         ▼
-   6. Two-Query Solver (Q1: negated obligations; Q2: precondition satisfiability)
+   6. Solver (Q1: negated obligations, bounded retry on unknown; Q2: precondition satisfiability; Q3: assert reachability)
 
 Comparison with Existing Python Tools
 -------------------------------------
@@ -98,7 +98,7 @@ Comparison with Existing Python Tools
      - Runtime / AST linter
      - Runtime pre/post checks
    * - ``tadasu``
-     - Full SMT proof within v1 subset
+     - Full SMT proof within the supported subset
      - Separate ``laws.py`` + Git lock
      - Pure AST-to-Z3 (zero import/exec)
      - Transitive Merkle cache (ms)

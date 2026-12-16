@@ -154,6 +154,22 @@ When you see ``VACUOUS``, inspect every ``require(...)`` and any domain bounds
 on ``IntEnum`` or ``Literal[...]`` parameters to confirm at least one valid input
 tuple exists.
 
+``tadasu`` also checks that **every** ``assert`` written in the law body can be
+reached by some valid input. An assertion inside a branch the preconditions rule
+out, or after an unconditional ``return``, proves nothing, so the law is
+``VACUOUS`` and the diagnostic points at that assertion:
+
+.. code-block:: python
+
+   @law
+   def law_dead_branch(x: int) -> None:
+       require(x > 5)
+       if x < 3:
+           assert x == 99   # unreachable -> VACUOUS, never PROVED
+
+Assertions inside helper functions are not checked for reachability, since
+defensive checks there are often unreachable by design.
+
 Bounding Non-Linear Arithmetic for Fast Proofs
 ----------------------------------------------
 
@@ -171,3 +187,10 @@ To keep proofs fast and prevent ``UNKNOWN`` timeouts:
 3. **Raise the timeout selectively** on harder laws with
    ``@law(timeout_ms=5000)`` or globally via ``--timeout-ms`` or
    ``[tool.tadasu].timeout_ms`` in ``pyproject.toml``.
+
+When the main query returns ``unknown``, ``tadasu`` retries the counterexample
+search with integer inputs boxed to ``[-8, 8]``, ``[-64, 64]``, and
+``[-1024, 1024]`` (a separate budget equal to the law timeout). Bounds only add
+constraints, so any model found is a genuine counterexample and the law is
+``FALSIFIED``; otherwise it stays ``UNKNOWN`` and the diagnostic states the
+largest box with no counterexample. ``UNKNOWN`` is never upgraded to ``PROVED``.

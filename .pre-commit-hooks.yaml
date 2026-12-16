@@ -1,0 +1,7 @@
+- id: tadasu
+  name: tadasu check
+  description: Statically verify tadasu laws with Z3.
+  entry: tadasu check
+  language: python
+  pass_filenames: false
+  types: [python]

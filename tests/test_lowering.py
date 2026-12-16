@@ -256,7 +256,7 @@ def test_cross_module_constants_defaults_and_namedtuple(tmp_path: Path) -> None:
     ("code", "expected_line"),
     [
         ("def law_float_div(x: int) -> None:\n    y = x / 2\n    assert y > 0\n", 2),
-        ("def law_for(x: int) -> None:\n    for i in range(3):\n        x = x + 1\n", 2),
+        ("def law_for(x: int) -> None:\n    for i in range(x):\n        x = x + 1\n", 2),
         ("def law_while(x: int) -> None:\n    while x > 0:\n        x = x - 1\n", 2),
         ("def law_bit(x: int) -> None:\n    y = x & 1\n", 2),
         ("def law_pow_sym(x: int, n: int) -> None:\n    y = x ** n\n", 2),

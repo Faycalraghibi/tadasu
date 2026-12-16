@@ -48,14 +48,14 @@ def test_resolves_enums_literals_and_frozen_records_and_formats_models(tmp_path:
     assert "Role." in rendered
 
 
-def test_rejects_mutable_dataclass_float_optional_and_mixed_literal(tmp_path: Path) -> None:
+def test_rejects_mutable_dataclass_float_union_and_mixed_literal(tmp_path: Path) -> None:
     mod = tmp_path / "bad_types.py"
     mod.write_text(
         "from dataclasses import dataclass\n"
         "from typing import Literal, Optional\n\n"
         "@dataclass\nclass MutableBox:\n    x: int\n\n"
         "def f1(x: float) -> int: return 0\n"
-        "def f2(x: Optional[int]) -> int: return 0\n"
+        "def f2(x: int | bool) -> int: return 0\n"
         "def f3(x: Literal['a', 1]) -> int: return 0\n"
         "def f4(x: MutableBox) -> int: return 0\n",
         encoding="utf-8",
@@ -246,7 +246,6 @@ def test_rejects_invalid_enums_dataclasses_and_recursive_records(tmp_path: Path)
         "BoolInIntEnum",
         "Unfrozen",
         "WithPostInit",
-        "WithMethod",
         "Child",
         "Node",
         "CycleA",
@@ -306,7 +305,7 @@ def test_mutual_recursion_empty_record_and_order_independent_str_literal_sort(tm
         "class Empty:\n    pass\n\n"
         "class BadNT(NamedTuple):\n"
         "    x: int\n"
-        "    def helper(self) -> int: return self.x\n\n"
+        "    def __eq__(self, other: object) -> bool: return True\n\n"
         "@dataclass(frozen=True)\n"
         "class MutA:\n    b: MutB\n\n"
         "@dataclass(frozen=True)\n"

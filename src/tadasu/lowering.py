@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -20,12 +20,20 @@ from tadasu.types import (
     IntEnumType,
     IntType,
     LiteralType,
+    NoneType,
+    OptionalType,
     RecordType,
     TadasuType,
+    TupleType,
     Z3TypeRegistry,
+    _extract_literal_value,
     _is_stdlib_symbol,
     _resolve_expr_symbol,
+    type_display,
 )
+
+# shortcut: loops are unrolled, so iteration counts are capped; raise if real laws need more.
+_MAX_LOOP_UNROLL = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +64,8 @@ class ProofObligation:
     active_requires: tuple[z3.BoolRef, ...]
     path_guard: z3.BoolRef
     condition: z3.BoolRef
+    # Law-level asserts must be reachable; an unreachable one makes the law VACUOUS.
+    check_reachable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +121,14 @@ def _or_guard(g1: z3.BoolRef, g2: z3.BoolRef) -> z3.BoolRef:
     return cast(z3.BoolRef, z3.Or(g1, g2))
 
 
+def _not_guard(g: z3.BoolRef) -> z3.BoolRef:
+    if z3.is_true(g):
+        return z3.BoolVal(False)
+    if z3.is_false(g):
+        return z3.BoolVal(True)
+    return cast(z3.BoolRef, z3.Not(g))
+
+
 def _is_numeric_or_bool(typ: TadasuType) -> bool:
     return isinstance(typ, (IntType, IntEnumType, BoolType)) or (
         isinstance(typ, LiteralType) and typ.kind in ("int", "bool")
@@ -121,6 +139,14 @@ def _is_int_like(typ: TadasuType) -> bool:
     return isinstance(typ, (IntType, IntEnumType)) or (
         isinstance(typ, LiteralType) and typ.kind == "int"
     )
+
+
+def _is_plain_int(typ: TadasuType) -> bool:
+    """Declared ``int``: at runtime it may hold a bool or IntEnum member (subclasses of int).
+
+    ``Literal[...]`` int values are exact, so they are excluded.
+    """
+    return isinstance(typ, IntType)
 
 
 def _is_bool_like(typ: TadasuType) -> bool:
@@ -140,6 +166,10 @@ def _root_name_of_attr(expr: ast.expr) -> str | None:
 
 def _is_bool_literal_node(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, bool)
+
+
+def _is_none_literal_node(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
 
 
 def _extract_raise_message(stmt: ast.Raise) -> str | None:
@@ -167,6 +197,7 @@ class _LoweringEngine:
         self._const_stack: list[tuple[Path, str]] = []
         self._call_stack: list[tuple[Path, str]] = []
         self._record_files: dict[str, Path] = {}
+        self._div_witnesses: dict[tuple[int, int], tuple[z3.ArithRef, z3.ArithRef]] = {}
 
     def _fresh_name(self, prefix: str) -> str:
         return f"__tadasu_{prefix}_{next(self._counter)}"
@@ -380,6 +411,19 @@ class _LoweringEngine:
             return z3.BoolVal(True)
         if isinstance(tv.typ, EnumType):
             return z3.BoolVal(True)
+        if isinstance(tv.typ, NoneType):
+            return z3.BoolVal(False)
+        if isinstance(tv.typ, OptionalType):
+            inner = TypedExpr(tv.typ.inner, self.registry.unwrap(tv.typ, tv.expr))
+            return cast(
+                z3.BoolRef,
+                z3.And(
+                    z3.Not(self.registry.is_none(tv.typ, tv.expr)),
+                    self._to_bool(inner, file_path, node),
+                ),
+            )
+        if isinstance(tv.typ, TupleType):
+            return z3.BoolVal(len(tv.typ.elems) > 0)
         if isinstance(tv.typ, RecordType):
             if len(tv.typ.fields) == 0:
                 raise self._unsupported(
@@ -390,15 +434,109 @@ class _LoweringEngine:
             return z3.BoolVal(True)
         raise self._unsupported(f"Cannot convert {tv.typ} to bool", file_path, node)
 
+    def _deopt(
+        self,
+        tv: TypedExpr,
+        guard: z3.BoolRef,
+        file_path: Path,
+        node: ast.AST,
+        message: str = "value may be None",
+    ) -> TypedExpr:
+        """Use a possibly-``None`` value where a concrete value is required.
+
+        Python raises ``TypeError``/``AttributeError`` when ``None`` reaches such a
+        use, so this records an obligation that the value is present on ``guard``.
+        """
+        if isinstance(tv.typ, NoneType):
+            raise self._unsupported(
+                "The literal 'None' cannot be used where a value is required",
+                file_path,
+                node,
+            )
+        if not isinstance(tv.typ, OptionalType):
+            return tv
+        self._obligations.append(
+            ProofObligation(
+                kind=FailureKind.UNHANDLED_EXCEPTION,
+                span=self._span(file_path, node),
+                expression=f"{ast.unparse(node) if isinstance(node, ast.expr) else 'value'} is not None",
+                message=message,
+                active_requires=tuple(self._active_requires),
+                path_guard=guard,
+                condition=cast(z3.BoolRef, z3.Not(self.registry.is_none(tv.typ, tv.expr))),
+            )
+        )
+        return TypedExpr(tv.typ.inner, self.registry.unwrap(tv.typ, tv.expr))
+
     def _coerce_to_type(
         self,
         tv: TypedExpr,
         target: TadasuType,
         file_path: Path,
         node: ast.AST,
+        guard: z3.BoolRef | None = None,
     ) -> TypedExpr:
         if tv.typ == target:
             return tv
+
+        if isinstance(target, OptionalType):
+            if isinstance(tv.typ, NoneType):
+                return TypedExpr(target, self.registry.none_value(target))
+            if isinstance(tv.typ, OptionalType):
+                inner_tv = TypedExpr(tv.typ.inner, self.registry.unwrap(tv.typ, tv.expr))
+                inner_c = self._coerce_to_type(inner_tv, target.inner, file_path, node)
+                return TypedExpr(
+                    target,
+                    z3.If(
+                        self.registry.is_none(tv.typ, tv.expr),
+                        self.registry.none_value(target),
+                        self.registry.some_value(target, inner_c.expr),
+                    ),
+                )
+            inner_c = self._coerce_to_type(tv, target.inner, file_path, node, guard)
+            return TypedExpr(target, self.registry.some_value(target, inner_c.expr))
+
+        if isinstance(tv.typ, OptionalType):
+            if guard is None:
+                raise self._unsupported(
+                    f"Expected {type_display(target)}, got {type_display(tv.typ)}",
+                    file_path,
+                    node,
+                )
+            narrowed = self._deopt(
+                tv,
+                guard,
+                file_path,
+                node,
+                f"value may be None where {type_display(target)} is declared (static type violation)",
+            )
+            return self._coerce_to_type(narrowed, target, file_path, node, guard)
+
+        if isinstance(target, NoneType) or isinstance(tv.typ, NoneType):
+            raise self._unsupported(
+                f"Expected {type_display(target)}, got {type_display(tv.typ)}",
+                file_path,
+                node,
+            )
+
+        if isinstance(target, TupleType):
+            if not isinstance(tv.typ, TupleType) or len(tv.typ.elems) != len(target.elems):
+                raise self._unsupported(
+                    f"Expected {type_display(target)}, got {type_display(tv.typ)}",
+                    file_path,
+                    node,
+                )
+            items = [
+                self._coerce_to_type(
+                    TypedExpr(src_t, self.registry.tuple_item(tv.typ, tv.expr, i)),
+                    dst_t,
+                    file_path,
+                    node,
+                    guard,
+                ).expr
+                for i, (src_t, dst_t) in enumerate(zip(tv.typ.elems, target.elems, strict=True))
+            ]
+            return TypedExpr(target, self.registry.construct_tuple(target, items))
 
         if isinstance(target, IntType):
             if _is_numeric_or_bool(tv.typ):
@@ -481,6 +619,29 @@ class _LoweringEngine:
     ) -> TadasuType:
         if t1 == t2:
             return t1
+        if isinstance(t1, NoneType) and isinstance(t2, OptionalType):
+            return t2
+        if isinstance(t2, NoneType) and isinstance(t1, OptionalType):
+            return t1
+        if isinstance(t1, NoneType):
+            return OptionalType(t2)
+        if isinstance(t2, NoneType):
+            return OptionalType(t1)
+        if isinstance(t1, OptionalType) or isinstance(t2, OptionalType):
+            in1 = t1.inner if isinstance(t1, OptionalType) else t1
+            in2 = t2.inner if isinstance(t2, OptionalType) else t2
+            return OptionalType(self._merge_types(in1, in2, file_path, node))
+        if (
+            isinstance(t1, TupleType)
+            and isinstance(t2, TupleType)
+            and len(t1.elems) == len(t2.elems)
+        ):
+            return TupleType(
+                tuple(
+                    self._merge_types(a, b, file_path, node)
+                    for a, b in zip(t1.elems, t2.elems, strict=True)
+                )
+            )
         if isinstance(t1, LiteralType) and isinstance(t2, LiteralType) and t1.kind == t2.kind:
             return LiteralType(
                 kind=t1.kind,
@@ -494,7 +655,7 @@ class _LoweringEngine:
             if t1.qualname == t2.qualname:
                 return t1
         raise self._unsupported(
-            f"Incompatible types across branches: {t1} vs {t2}",
+            f"Incompatible types across branches: {type_display(t1)} vs {type_display(t2)}",
             file_path,
             node,
         )
@@ -505,10 +666,30 @@ class _LoweringEngine:
         scope: _LexicalScope,
         state: _BlockState,
     ) -> None:
-        for stmt in stmts:
+        for idx, stmt in enumerate(stmts):
             if state.terminated:
+                if not scope.in_helper and not scope.in_constant:
+                    self._record_dead_asserts(stmts[idx:], scope)
                 break
             self._lower_stmt(stmt, scope, state)
+
+    def _record_dead_asserts(self, stmts: Sequence[ast.stmt], scope: _LexicalScope) -> None:
+        """Register law asserts that follow an unconditional exit so they are flagged unreachable."""
+        for stmt in stmts:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Assert):
+                    self._obligations.append(
+                        ProofObligation(
+                            kind=FailureKind.ASSERTION_FAILED,
+                            span=self._span(scope.file_path, sub),
+                            expression=ast.unparse(sub.test),
+                            message=None,
+                            active_requires=tuple(self._active_requires),
+                            path_guard=z3.BoolVal(False),
+                            condition=z3.BoolVal(True),
+                            check_reachable=True,
+                        )
+                    )
 
     def _lower_stmt(
         self,
@@ -529,15 +710,14 @@ class _LoweringEngine:
             return
 
         if isinstance(stmt, ast.Assign):
-            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+            if len(stmt.targets) != 1:
                 raise self._unsupported(
-                    "Only simple variable assignments 'x = expr' are supported",
+                    "Chained assignments 'a = b = expr' are not supported",
                     scope.file_path,
                     stmt,
                 )
-            var_name = stmt.targets[0].id
             val = self._lower_expr(stmt.value, scope, state, state.active_guard)
-            self._bind_var(var_name, val, state, scope.file_path, stmt)
+            self._bind_target(stmt.targets[0], val, scope, state, stmt)
             return
 
         if isinstance(stmt, ast.AnnAssign):
@@ -552,7 +732,9 @@ class _LoweringEngine:
             state.declared_types[var_name] = ann_type
             if stmt.value is not None:
                 val = self._lower_expr(stmt.value, scope, state, state.active_guard)
-                coerced = self._coerce_to_type(val, ann_type, scope.file_path, stmt.value)
+                coerced = self._coerce_to_type(
+                    val, ann_type, scope.file_path, stmt.value, state.active_guard
+                )
                 state.env[var_name] = coerced
                 state.partially_defined.pop(var_name, None)
             return
@@ -600,6 +782,7 @@ class _LoweringEngine:
                     active_requires=tuple(self._active_requires),
                     path_guard=state.active_guard,
                     condition=cond_bool,
+                    check_reachable=not scope.in_helper and not scope.in_constant,
                 )
             )
             state.active_guard = _and_guard(state.active_guard, cond_bool)
@@ -671,6 +854,7 @@ class _LoweringEngine:
                 scope.expected_return_type,
                 scope.file_path,
                 stmt.value,
+                state.active_guard,
             )
             scope.returned.append((state.active_guard, coerced))
             state.active_guard = z3.BoolVal(False)
@@ -680,6 +864,14 @@ class _LoweringEngine:
 
         if isinstance(stmt, ast.If):
             self._lower_if(stmt, scope, state)
+            return
+
+        if isinstance(stmt, ast.For):
+            self._lower_for(stmt, scope, state)
+            return
+
+        if isinstance(stmt, ast.Match):
+            self._lower_match(stmt, scope, state)
             return
 
         raise self._unsupported(
@@ -698,9 +890,311 @@ class _LoweringEngine:
     ) -> None:
         declared = state.declared_types.get(var_name)
         if declared is not None:
-            val = self._coerce_to_type(val, declared, file_path, node)
+            val = self._coerce_to_type(val, declared, file_path, node, state.active_guard)
         state.env[var_name] = val
         state.partially_defined.pop(var_name, None)
+
+    def _bind_target(
+        self,
+        target: ast.expr,
+        val: TypedExpr,
+        scope: _LexicalScope,
+        state: _BlockState,
+        node: ast.AST,
+    ) -> None:
+        if isinstance(target, ast.Name):
+            self._bind_var(target.id, val, state, scope.file_path, node)
+            return
+        if isinstance(target, (ast.Tuple, ast.List)) and not any(
+            isinstance(e, ast.Starred) for e in target.elts
+        ):
+            val = self._deopt(val, state.active_guard, scope.file_path, target)
+            if not isinstance(val.typ, TupleType) or len(val.typ.elems) != len(target.elts):
+                raise self._unsupported(
+                    f"Cannot unpack {type_display(val.typ)} into {len(target.elts)} targets",
+                    scope.file_path,
+                    node,
+                )
+            for i, (elt, elt_t) in enumerate(zip(target.elts, val.typ.elems, strict=True)):
+                item = TypedExpr(elt_t, self.registry.tuple_item(val.typ, val.expr, i))
+                self._bind_target(elt, item, scope, state, node)
+            return
+        raise self._unsupported(
+            "Only variable and fixed-size tuple unpacking assignment targets are supported",
+            scope.file_path,
+            node,
+        )
+
+    def _lower_for(
+        self,
+        stmt: ast.For,
+        scope: _LexicalScope,
+        state: _BlockState,
+    ) -> None:
+        guard = state.active_guard
+        items: list[TypedExpr]
+        it = stmt.iter
+        if (
+            isinstance(it, ast.Call)
+            and isinstance(it.func, ast.Name)
+            and it.func.id == "range"
+            and self._resolve_callable_symbol(it.func, scope, state) is None
+            and it.func.id not in state.env
+            and it.func.id not in scope.local_shadowed
+        ):
+            if it.keywords or not 1 <= len(it.args) <= 3:
+                raise self._unsupported("'range()' expects 1 to 3 positional arguments", scope.file_path, it)
+            bounds: list[int] = []
+            for arg in it.args:
+                tv = self._deopt(self._lower_expr(arg, scope, state, guard), guard, scope.file_path, arg)
+                simplified = z3.simplify(self._to_int(tv, scope.file_path, arg))
+                if not z3.is_int_value(simplified):
+                    raise self._unsupported(
+                        "Loop bounds must be compile-time constants (symbolic 'range()' is not supported)",
+                        scope.file_path,
+                        arg,
+                    )
+                bounds.append(simplified.as_long())
+            if len(bounds) == 3 and bounds[2] == 0:
+                raise self._unsupported("'range()' step must not be zero", scope.file_path, it)
+            values = range(*bounds)
+            if len(values) > _MAX_LOOP_UNROLL:
+                raise self._unsupported(
+                    f"Loop has {len(values)} iterations; at most {_MAX_LOOP_UNROLL} are unrolled",
+                    scope.file_path,
+                    stmt,
+                )
+            items = [TypedExpr(LiteralType("int", (v,)), z3.IntVal(v)) for v in values]
+        else:
+            seq = self._deopt(self._lower_expr(it, scope, state, guard), guard, scope.file_path, it)
+            if not isinstance(seq.typ, TupleType):
+                raise self._unsupported(
+                    "Only 'for' loops over constant 'range(...)' or fixed-size tuples are supported",
+                    scope.file_path,
+                    it,
+                )
+            items = [
+                TypedExpr(t, self.registry.tuple_item(seq.typ, seq.expr, i))
+                for i, t in enumerate(seq.typ.elems)
+            ]
+
+        if not items and not scope.in_helper and not scope.in_constant:
+            self._record_dead_asserts(stmt.body, scope)
+        for item in items:
+            if state.terminated:
+                break
+            self._bind_target(stmt.target, item, scope, state, stmt)
+            self._lower_stmts(stmt.body, scope, state)
+        # No 'break' is supported, so the 'else' clause always runs after the loop.
+        self._lower_stmts(stmt.orelse, scope, state)
+
+    def _lower_match(
+        self,
+        stmt: ast.Match,
+        scope: _LexicalScope,
+        state: _BlockState,
+    ) -> None:
+        subject = self._lower_expr(stmt.subject, scope, state, state.active_guard)
+        self._lower_match_cases(stmt, 0, subject, scope, state)
+
+    def _lower_match_cases(
+        self,
+        stmt: ast.Match,
+        idx: int,
+        subject: TypedExpr,
+        scope: _LexicalScope,
+        state: _BlockState,
+    ) -> None:
+        if idx >= len(stmt.cases):
+            return
+        case = stmt.cases[idx]
+        cond, bindings = self._match_pattern(case.pattern, subject, scope, state)
+        pattern_cond = cond
+        if case.guard is not None:
+            guard_state = _BlockState(
+                env={**state.env, **bindings},
+                declared_types=dict(state.declared_types),
+                partially_defined=dict(state.partially_defined),
+                active_guard=_and_guard(state.active_guard, cond),
+            )
+            for name in bindings:
+                guard_state.partially_defined.pop(name, None)
+            cond = _and_guard(
+                cond,
+                self._lower_condition(case.guard, scope, guard_state, guard_state.active_guard),
+            )
+
+        def _then(branch: _BlockState) -> None:
+            for name, val in bindings.items():
+                self._bind_var(name, val, branch, scope.file_path, case.pattern)
+            self._lower_stmts(case.body, scope, branch)
+
+        def _else(branch: _BlockState) -> None:
+            if case.guard is not None and bindings:
+                # CPython binds captures before evaluating the guard, so a failed guard
+                # leaves them bound: new value where the pattern matched, old elsewhere.
+                for name, val in bindings.items():
+                    if name in branch.env and name not in branch.partially_defined:
+                        old = branch.env[name]
+                        merged_t = self._merge_types(old.typ, val.typ, scope.file_path, case.pattern)
+                        new_c = self._coerce_to_type(val, merged_t, scope.file_path, case.pattern)
+                        old_c = self._coerce_to_type(old, merged_t, scope.file_path, case.pattern)
+                        self._bind_var(
+                            name,
+                            TypedExpr(merged_t, z3.If(pattern_cond, new_c.expr, old_c.expr)),
+                            branch,
+                            scope.file_path,
+                            case.pattern,
+                        )
+                    else:
+                        branch.partially_defined[name] = Diagnostic(
+                            f"Variable '{name}' is only bound when a guarded case pattern matched",
+                            self._span(scope.file_path, case.pattern),
+                        )
+            self._lower_match_cases(stmt, idx + 1, subject, scope, branch)
+
+        self._lower_branch(cond, _then, _else, scope, state, case.pattern)
+
+    def _match_pattern(
+        self,
+        pattern: ast.pattern,
+        subject: TypedExpr,
+        scope: _LexicalScope,
+        state: _BlockState,
+    ) -> tuple[z3.BoolRef, dict[str, TypedExpr]]:
+        fp = scope.file_path
+        if isinstance(pattern, ast.MatchAs):
+            if pattern.pattern is None:
+                cond: z3.BoolRef = z3.BoolVal(True)
+                binds: dict[str, TypedExpr] = {}
+            else:
+                cond, binds = self._match_pattern(pattern.pattern, subject, scope, state)
+            if pattern.name is not None:
+                binds = {**binds, pattern.name: subject}
+            return cond, binds
+
+        if isinstance(pattern, ast.MatchValue):
+            value = self._lower_expr(pattern.value, scope, state, state.active_guard)
+            return self._eq_values(subject, value, fp, pattern), {}
+
+        if isinstance(pattern, ast.MatchSingleton):
+            return self._identity_check(subject, pattern.value, fp, pattern), {}
+
+        if isinstance(pattern, ast.MatchOr):
+            conds: list[z3.BoolRef] = []
+            for alt in pattern.patterns:
+                alt_cond, alt_binds = self._match_pattern(alt, subject, scope, state)
+                if alt_binds:
+                    raise self._unsupported(
+                        "Capture names inside '|' patterns are not supported",
+                        fp,
+                        alt,
+                    )
+                conds.append(alt_cond)
+            return cast(z3.BoolRef, z3.Or(*conds)), {}
+
+        if isinstance(pattern, ast.MatchSequence):
+            if any(isinstance(p, ast.MatchStar) for p in pattern.patterns):
+                raise self._unsupported("Star patterns '*rest' are not supported", fp, pattern)
+            if not isinstance(subject.typ, TupleType):
+                raise self._unsupported(
+                    f"Sequence patterns require a fixed-size tuple subject, got {type_display(subject.typ)}",
+                    fp,
+                    pattern,
+                )
+            if len(pattern.patterns) != len(subject.typ.elems):
+                return z3.BoolVal(False), {}
+            parts: list[z3.BoolRef] = []
+            binds = {}
+            for i, (sub, elem_t) in enumerate(zip(pattern.patterns, subject.typ.elems, strict=True)):
+                item = TypedExpr(elem_t, self.registry.tuple_item(subject.typ, subject.expr, i))
+                sub_cond, sub_binds = self._match_pattern(sub, item, scope, state)
+                parts.append(sub_cond)
+                binds.update(sub_binds)
+            return cast(z3.BoolRef, z3.And(*parts)) if parts else z3.BoolVal(True), binds
+
+        if isinstance(pattern, ast.MatchClass):
+            return self._match_class(pattern, subject, scope, state)
+
+        raise self._unsupported(
+            f"Unsupported match pattern '{type(pattern).__name__}'",
+            fp,
+            pattern,
+        )
+
+    def _match_class(
+        self,
+        pattern: ast.MatchClass,
+        subject: TypedExpr,
+        scope: _LexicalScope,
+        state: _BlockState,
+    ) -> tuple[z3.BoolRef, dict[str, TypedExpr]]:
+        fp = scope.file_path
+        sym = self._resolve_callable_symbol(pattern.cls, scope, state)
+        if sym is None and isinstance(pattern.cls, ast.Name) and pattern.cls.id in {"int", "bool"}:
+            if pattern.patterns or pattern.kwd_patterns:
+                raise self._unsupported(
+                    f"Sub-patterns in '{pattern.cls.id}()' are not supported", fp, pattern
+                )
+            subj = subject
+            present: z3.BoolRef = z3.BoolVal(True)
+            if isinstance(subj.typ, OptionalType):
+                present = cast(z3.BoolRef, z3.Not(self.registry.is_none(subj.typ, subj.expr)))
+                subj = TypedExpr(subj.typ.inner, self.registry.unwrap(subj.typ, subj.expr))
+            if pattern.cls.id == "bool" and _is_plain_int(subj.typ):
+                raise self._unsupported(
+                    "'case bool()' on an int-typed value is not modeled (a bool may have been passed as int)",
+                    fp,
+                    pattern,
+                )
+            # bool is a subclass of int, so int() also matches bools.
+            ok = _is_bool_like(subj.typ) or (pattern.cls.id == "int" and _is_int_like(subj.typ))
+            return (present if ok else z3.BoolVal(False)), {}
+        if sym is None or sym.kind != SymbolKind.CLASS:
+            raise self._unsupported(
+                f"Unsupported class pattern '{ast.unparse(pattern.cls)}'", fp, pattern
+            )
+        rec = self._resolve_class_type_tracked(sym)
+        if not isinstance(rec, RecordType):
+            raise self._unsupported(
+                f"Class patterns are only supported for records, not '{rec.name}'", fp, pattern
+            )
+
+        subj = subject
+        conds: list[z3.BoolRef] = []
+        if isinstance(subj.typ, OptionalType):
+            conds.append(cast(z3.BoolRef, z3.Not(self.registry.is_none(subj.typ, subj.expr))))
+            subj = TypedExpr(subj.typ.inner, self.registry.unwrap(subj.typ, subj.expr))
+        if not (isinstance(subj.typ, RecordType) and subj.typ.qualname == rec.qualname):
+            return z3.BoolVal(False), {}
+        if pattern.patterns and not rec.match_args:
+            raise self._unsupported(
+                f"'{rec.name}' sets match_args=False, so positional sub-patterns raise TypeError",
+                fp,
+                pattern,
+            )
+        if len(pattern.patterns) > len(rec.fields):
+            raise self._unsupported(
+                f"Too many positional sub-patterns for '{rec.name}'", fp, pattern
+            )
+        field_patterns: list[tuple[str, ast.pattern]] = [
+            (f.name, p) for f, p in zip(rec.fields, pattern.patterns, strict=False)
+        ]
+        field_names = {f.name for f in rec.fields}
+        for kw, p in zip(pattern.kwd_attrs, pattern.kwd_patterns, strict=True):
+            if kw not in field_names:
+                raise self._unsupported(f"Record '{rec.name}' has no field '{kw}'", fp, p)
+            field_patterns.append((kw, p))
+        binds: dict[str, TypedExpr] = {}
+        field_types = {f.name: f.typ for f in rec.fields}
+        for fname, p in field_patterns:
+            item = TypedExpr(
+                field_types[fname], self.registry.project_record_field(rec, subj.expr, fname)
+            )
+            sub_cond, sub_binds = self._match_pattern(p, item, scope, state)
+            conds.append(sub_cond)
+            binds.update(sub_binds)
+        return (cast(z3.BoolRef, z3.And(*conds)) if conds else z3.BoolVal(True)), binds
 
     def _lower_if(
         self,
@@ -708,8 +1202,26 @@ class _LoweringEngine:
         scope: _LexicalScope,
         state: _BlockState,
     ) -> None:
+        cond_bool = self._lower_condition(stmt.test, scope, state, state.active_guard)
+        self._lower_branch(
+            cond_bool,
+            lambda branch: self._lower_stmts(stmt.body, scope, branch),
+            lambda branch: self._lower_stmts(stmt.orelse, scope, branch),
+            scope,
+            state,
+            stmt,
+        )
+
+    def _lower_branch(
+        self,
+        cond_bool: z3.BoolRef,
+        lower_then: Callable[[_BlockState], None],
+        lower_else: Callable[[_BlockState], None],
+        scope: _LexicalScope,
+        state: _BlockState,
+        stmt: ast.AST,
+    ) -> None:
         guard_before = state.active_guard
-        cond_bool = self._lower_condition(stmt.test, scope, state, guard_before)
 
         then_state = _BlockState(
             env=dict(state.env),
@@ -719,17 +1231,22 @@ class _LoweringEngine:
             terminated=False,
             narrowed=False,
         )
-        self._lower_stmts(stmt.body, scope, then_state)
+        lower_then(then_state)
 
         else_state = _BlockState(
             env=dict(state.env),
             declared_types=dict(state.declared_types),
             partially_defined=dict(state.partially_defined),
-            active_guard=_and_guard(guard_before, z3.Not(cond_bool)),
+            active_guard=_and_guard(guard_before, _not_guard(cond_bool)),
             terminated=False,
             narrowed=False,
         )
-        self._lower_stmts(stmt.orelse, scope, else_state)
+        lower_else(else_state)
+
+        # A branch whose guard is literally False is unreachable (e.g. after `case _:`).
+        for branch in (then_state, else_state):
+            if z3.is_false(branch.active_guard):
+                branch.terminated = True
 
         if then_state.terminated and else_state.terminated:
             state.active_guard = z3.BoolVal(False)
@@ -960,6 +1477,8 @@ class _LoweringEngine:
             if isinstance(val, str):
                 lit_t = LiteralType("str", (val,))
                 return TypedExpr(lit_t, self.registry.str_literal_expr(lit_t, val))
+            if val is None:
+                return TypedExpr(NoneType(), z3.BoolVal(False))
             raise self._unsupported(
                 f"Unsupported literal constant '{val!r}'",
                 scope.file_path,
@@ -1033,6 +1552,40 @@ class _LoweringEngine:
         if isinstance(expr, ast.Call):
             return self._lower_call(expr, scope, state, guard)
 
+        if isinstance(expr, ast.Tuple):
+            if any(isinstance(e, ast.Starred) for e in expr.elts):
+                raise self._unsupported("Starred tuple elements are not supported", scope.file_path, expr)
+            elems = [self._lower_expr(e, scope, state, guard) for e in expr.elts]
+            tup_t = TupleType(tuple(e.typ for e in elems))
+            return TypedExpr(tup_t, self.registry.construct_tuple(tup_t, [e.expr for e in elems]))
+
+        if isinstance(expr, ast.Subscript):
+            seq = self._deopt(
+                self._lower_expr(expr.value, scope, state, guard), guard, scope.file_path, expr.value
+            )
+            if not isinstance(seq.typ, TupleType):
+                raise self._unsupported(
+                    f"Subscript is only supported on fixed-size tuples, got {type_display(seq.typ)}",
+                    scope.file_path,
+                    expr,
+                )
+            index = _extract_literal_value(expr.slice)
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise self._unsupported(
+                    "Tuple index must be an integer literal", scope.file_path, expr.slice
+                )
+            size = len(seq.typ.elems)
+            if not -size <= index < size:
+                raise self._unsupported(
+                    f"Tuple index {index} out of range for {type_display(seq.typ)}",
+                    scope.file_path,
+                    expr.slice,
+                )
+            index %= size
+            return TypedExpr(
+                seq.typ.elems[index], self.registry.tuple_item(seq.typ, seq.expr, index)
+            )
+
         raise self._unsupported(
             f"Unsupported expression '{type(expr).__name__}'",
             scope.file_path,
@@ -1050,6 +1603,8 @@ class _LoweringEngine:
         node: ast.AST,
         guard: z3.BoolRef,
     ) -> TypedExpr:
+        lhs = self._deopt(lhs, guard, file_path, left_node)
+        rhs = self._deopt(rhs, guard, file_path, right_node)
         if isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
             a = self._to_int(lhs, file_path, left_node)
             b = self._to_int(rhs, file_path, right_node)
@@ -1073,21 +1628,7 @@ class _LoweringEngine:
                     condition=cast(z3.BoolRef, b != 0),
                 )
             )
-            q = z3.Int(self._fresh_name("div_q"))
-            r = z3.Int(self._fresh_name("div_r"))
-            self._auxiliary_constraints.append(
-                cast(
-                    z3.BoolRef,
-                    z3.Implies(
-                        z3.And(guard, b != 0),
-                        z3.And(
-                            a == b * q + r,
-                            z3.Implies(b > 0, z3.And(r >= 0, r < b)),
-                            z3.Implies(b < 0, z3.And(r > b, r <= 0)),
-                        ),
-                    ),
-                )
-            )
+            q, r = self._div_witness(a, b)
             return TypedExpr(IntType(), q if isinstance(op, ast.FloorDiv) else r)
 
         if isinstance(op, ast.Pow):
@@ -1122,6 +1663,36 @@ class _LoweringEngine:
             file_path,
             node,
         )
+
+    def _div_witness(self, a: z3.ExprRef, b: z3.ExprRef) -> tuple[z3.ArithRef, z3.ArithRef]:
+        """Return shared floor quotient/remainder witnesses for ``a // b`` and ``a % b``.
+
+        The definition is unguarded: for every ``a`` and non-zero ``b`` exactly one
+        ``(q, r)`` satisfies it, so it never restricts the input space. Sharing one
+        witness pair per structurally identical ``(a, b)`` lets Z3 relate ``a // b``
+        and ``a % b`` linearly instead of through non-linear reasoning.
+        """
+        key = (a.get_id(), b.get_id())
+        cached = self._div_witnesses.get(key)
+        if cached is not None:
+            return cached
+        q = z3.Int(self._fresh_name("div_q"))
+        r = z3.Int(self._fresh_name("div_r"))
+        self._auxiliary_constraints.append(
+            cast(
+                z3.BoolRef,
+                z3.Implies(
+                    b != 0,
+                    z3.And(
+                        a == b * q + r,
+                        z3.Implies(b > 0, z3.And(r >= 0, r < b)),
+                        z3.Implies(b < 0, z3.And(r > b, r <= 0)),
+                    ),
+                ),
+            )
+        )
+        self._div_witnesses[key] = (q, r)
+        return q, r
 
     def _lower_boolop(
         self,
@@ -1185,6 +1756,7 @@ class _LoweringEngine:
                 scope,
                 state,
                 expr,
+                cur_guard,
             )
             conjuncts.append(cmp_bool)
             cur_guard = _and_guard(cur_guard, cmp_bool)
@@ -1193,6 +1765,143 @@ class _LoweringEngine:
 
         result = conjuncts[0] if len(conjuncts) == 1 else cast(z3.BoolRef, z3.And(*conjuncts))
         return TypedExpr(BoolType(), result)
+
+    def _identity_check(
+        self,
+        subject: TypedExpr,
+        const: bool | None,
+        file_path: Path,
+        node: ast.AST,
+    ) -> z3.BoolRef:
+        """``subject is const`` for ``None`` / ``True`` / ``False``."""
+        if const is None:
+            if isinstance(subject.typ, NoneType):
+                return z3.BoolVal(True)
+            if isinstance(subject.typ, OptionalType):
+                return self.registry.is_none(subject.typ, subject.expr)
+            return z3.BoolVal(False)
+        present: z3.BoolRef = z3.BoolVal(True)
+        if isinstance(subject.typ, OptionalType):
+            present = cast(z3.BoolRef, z3.Not(self.registry.is_none(subject.typ, subject.expr)))
+            subject = TypedExpr(subject.typ.inner, self.registry.unwrap(subject.typ, subject.expr))
+        if _is_plain_int(subject.typ):
+            raise self._unsupported(
+                "Identity against True/False of an int-typed value is not modeled "
+                "(a bool may have been passed as int)",
+                file_path,
+                node,
+            )
+        if not _is_bool_like(subject.typ):
+            return z3.BoolVal(False)
+        return cast(z3.BoolRef, z3.And(present, subject.expr == z3.BoolVal(const)))
+
+    def _eq_values(
+        self,
+        lhs: TypedExpr,
+        rhs: TypedExpr,
+        file_path: Path,
+        full_node: ast.AST,
+    ) -> z3.BoolRef:
+        """Python ``lhs == rhs`` for supported types (structural for records and tuples)."""
+        left_node = right_node = full_node
+        if isinstance(lhs.typ, NoneType) or isinstance(rhs.typ, NoneType):
+            other = rhs if isinstance(lhs.typ, NoneType) else lhs
+            return self._identity_check(other, None, file_path, full_node)
+        if isinstance(lhs.typ, OptionalType) or isinstance(rhs.typ, OptionalType):
+            def _split(tv: TypedExpr) -> tuple[z3.BoolRef, TypedExpr]:
+                if isinstance(tv.typ, OptionalType):
+                    return (
+                        self.registry.is_none(tv.typ, tv.expr),
+                        TypedExpr(tv.typ.inner, self.registry.unwrap(tv.typ, tv.expr)),
+                    )
+                return z3.BoolVal(False), tv
+
+            l_none, l_val = _split(lhs)
+            r_none, r_val = _split(rhs)
+            return cast(
+                z3.BoolRef,
+                z3.Or(
+                    z3.And(l_none, r_none),
+                    z3.And(
+                        z3.Not(l_none),
+                        z3.Not(r_none),
+                        self._eq_values(l_val, r_val, file_path, full_node),
+                    ),
+                ),
+            )
+        if isinstance(lhs.typ, TupleType) or isinstance(rhs.typ, TupleType):
+            if not (
+                isinstance(lhs.typ, TupleType)
+                and isinstance(rhs.typ, TupleType)
+                and len(lhs.typ.elems) == len(rhs.typ.elems)
+            ):
+                return z3.BoolVal(False)
+            parts = [
+                self._eq_values(
+                    TypedExpr(lt, self.registry.tuple_item(lhs.typ, lhs.expr, i)),
+                    TypedExpr(rt, self.registry.tuple_item(rhs.typ, rhs.expr, i)),
+                    file_path,
+                    full_node,
+                )
+                for i, (lt, rt) in enumerate(zip(lhs.typ.elems, rhs.typ.elems, strict=True))
+            ]
+            return cast(z3.BoolRef, z3.And(*parts)) if parts else z3.BoolVal(True)
+        if _is_bool_like(lhs.typ) and _is_bool_like(rhs.typ):
+            eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
+        elif _is_numeric_or_bool(lhs.typ) and _is_numeric_or_bool(rhs.typ):
+            eq = cast(
+                z3.BoolRef,
+                self._to_int(lhs, file_path, left_node)
+                == self._to_int(rhs, file_path, right_node),
+            )
+        elif (
+            isinstance(lhs.typ, LiteralType)
+            and lhs.typ.kind == "str"
+            and isinstance(rhs.typ, LiteralType)
+            and rhs.typ.kind == "str"
+        ):
+            l_vals = tuple(str(v) for v in lhs.typ.values)
+            r_vals = tuple(str(v) for v in rhs.typ.values)
+            if set(l_vals) == set(r_vals):
+                eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
+            else:
+                shared = [v for v in l_vals if v in r_vals]
+                if not shared:
+                    eq = z3.BoolVal(False)
+                else:
+                    eq = cast(
+                        z3.BoolRef,
+                        z3.Or(
+                            *[
+                                z3.And(
+                                    lhs.expr == self.registry.str_literal_expr(lhs.typ, v),
+                                    rhs.expr == self.registry.str_literal_expr(rhs.typ, v),
+                                )
+                                for v in shared
+                            ]
+                        ),
+                    )
+        elif (
+            isinstance(lhs.typ, EnumType)
+            and isinstance(rhs.typ, EnumType)
+            and lhs.typ.qualname == rhs.typ.qualname
+        ):
+            eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
+        elif (
+            isinstance(lhs.typ, RecordType)
+            and isinstance(rhs.typ, RecordType)
+            and lhs.typ.qualname == rhs.typ.qualname
+        ):
+            eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
+        elif isinstance(lhs.typ, RecordType) and isinstance(rhs.typ, RecordType):
+            raise self._unsupported(
+                f"Cannot compare distinct record types '{lhs.typ.name}' and '{rhs.typ.name}'",
+                file_path,
+                full_node,
+            )
+        else:
+            eq = z3.BoolVal(False)
+        return eq
 
     def _lower_single_compare(
         self,
@@ -1204,8 +1913,36 @@ class _LoweringEngine:
         scope: _LexicalScope,
         state: _BlockState,
         full_node: ast.Compare,
+        guard: z3.BoolRef,
     ) -> z3.BoolRef:
         file_path = scope.file_path
+
+        if isinstance(op, (ast.Is, ast.IsNot)) and (
+            _is_none_literal_node(left_node) or _is_none_literal_node(right_node)
+        ):
+            other = rhs if _is_none_literal_node(left_node) else lhs
+            ident = self._identity_check(other, None, file_path, full_node)
+            return ident if isinstance(op, ast.Is) else cast(z3.BoolRef, z3.Not(ident))
+
+        if isinstance(op, (ast.In, ast.NotIn)):
+            container = self._deopt(rhs, guard, file_path, right_node)
+            if not isinstance(container.typ, TupleType):
+                raise self._unsupported(
+                    f"'in' is only supported on fixed-size tuples, got {type_display(container.typ)}",
+                    file_path,
+                    full_node,
+                )
+            hits = [
+                self._eq_values(
+                    lhs,
+                    TypedExpr(t, self.registry.tuple_item(container.typ, container.expr, i)),
+                    file_path,
+                    full_node,
+                )
+                for i, t in enumerate(container.typ.elems)
+            ]
+            found = cast(z3.BoolRef, z3.Or(*hits)) if hits else z3.BoolVal(False)
+            return found if isinstance(op, ast.In) else cast(z3.BoolRef, z3.Not(found))
 
         if isinstance(op, (ast.Is, ast.IsNot)):
             left_bool_lit = _is_bool_literal_node(left_node)
@@ -1220,86 +1957,39 @@ class _LoweringEngine:
                     full_node,
                 )
 
-            if left_bool_lit or right_bool_lit:
-                eq = (
-                    cast(z3.BoolRef, lhs.expr == rhs.expr)
-                    if (_is_bool_like(lhs.typ) and _is_bool_like(rhs.typ))
-                    else z3.BoolVal(False)
-                )
+            if left_bool_lit and right_bool_lit:
+                eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
+            elif left_bool_lit or right_bool_lit:
+                lit_node, other = (left_node, rhs) if left_bool_lit else (right_node, lhs)
+                assert isinstance(lit_node, ast.Constant)
+                eq = self._identity_check(other, bool(lit_node.value), file_path, full_node)
             else:
-                if (
-                    isinstance(lhs.typ, EnumType)
-                    and isinstance(rhs.typ, EnumType)
-                    and lhs.typ.qualname == rhs.typ.qualname
-                ) or (
-                    isinstance(lhs.typ, IntEnumType)
-                    and isinstance(rhs.typ, IntEnumType)
-                    and lhs.typ.qualname == rhs.typ.qualname
-                ):
-                    eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
+                member, other = (lhs, rhs) if left_enum_lit else (rhs, lhs)
+                present: z3.BoolRef = z3.BoolVal(True)
+                if isinstance(other.typ, OptionalType):
+                    present = cast(z3.BoolRef, z3.Not(self.registry.is_none(other.typ, other.expr)))
+                    other = TypedExpr(other.typ.inner, self.registry.unwrap(other.typ, other.expr))
+                assert isinstance(member.typ, (EnumType, IntEnumType))
+                if type(other.typ) is type(member.typ) and other.typ.qualname == member.typ.qualname:
+                    eq = cast(z3.BoolRef, z3.And(present, other.expr == member.expr))
+                elif isinstance(member.typ, IntEnumType) and _is_plain_int(other.typ):
+                    raise self._unsupported(
+                        "Identity against an IntEnum member of an int-typed value is not modeled "
+                        "(the member may have been passed as int)",
+                        file_path,
+                        full_node,
+                    )
                 else:
                     eq = z3.BoolVal(False)
             return eq if isinstance(op, ast.Is) else cast(z3.BoolRef, z3.Not(eq))
 
         if isinstance(op, (ast.Eq, ast.NotEq)):
-            if _is_bool_like(lhs.typ) and _is_bool_like(rhs.typ):
-                eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
-            elif _is_numeric_or_bool(lhs.typ) and _is_numeric_or_bool(rhs.typ):
-                eq = cast(
-                    z3.BoolRef,
-                    self._to_int(lhs, file_path, left_node)
-                    == self._to_int(rhs, file_path, right_node),
-                )
-            elif (
-                isinstance(lhs.typ, LiteralType)
-                and lhs.typ.kind == "str"
-                and isinstance(rhs.typ, LiteralType)
-                and rhs.typ.kind == "str"
-            ):
-                l_vals = tuple(str(v) for v in lhs.typ.values)
-                r_vals = tuple(str(v) for v in rhs.typ.values)
-                if set(l_vals) == set(r_vals):
-                    eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
-                else:
-                    shared = [v for v in l_vals if v in r_vals]
-                    if not shared:
-                        eq = z3.BoolVal(False)
-                    else:
-                        eq = cast(
-                            z3.BoolRef,
-                            z3.Or(
-                                *[
-                                    z3.And(
-                                        lhs.expr == self.registry.str_literal_expr(lhs.typ, v),
-                                        rhs.expr == self.registry.str_literal_expr(rhs.typ, v),
-                                    )
-                                    for v in shared
-                                ]
-                            ),
-                        )
-            elif (
-                isinstance(lhs.typ, EnumType)
-                and isinstance(rhs.typ, EnumType)
-                and lhs.typ.qualname == rhs.typ.qualname
-            ):
-                eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
-            elif (
-                isinstance(lhs.typ, RecordType)
-                and isinstance(rhs.typ, RecordType)
-                and lhs.typ.qualname == rhs.typ.qualname
-            ):
-                eq = cast(z3.BoolRef, lhs.expr == rhs.expr)
-            elif isinstance(lhs.typ, RecordType) and isinstance(rhs.typ, RecordType):
-                raise self._unsupported(
-                    f"Cannot compare distinct record types '{lhs.typ.name}' and '{rhs.typ.name}'",
-                    file_path,
-                    full_node,
-                )
-            else:
-                eq = z3.BoolVal(False)
+            eq = self._eq_values(lhs, rhs, file_path, full_node)
             return eq if isinstance(op, ast.Eq) else cast(z3.BoolRef, z3.Not(eq))
 
         if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+            lhs = self._deopt(lhs, guard, file_path, left_node)
+            rhs = self._deopt(rhs, guard, file_path, right_node)
             a = self._to_int(lhs, file_path, left_node)
             b = self._to_int(rhs, file_path, right_node)
             if isinstance(op, ast.Lt):
@@ -1355,14 +2045,30 @@ class _LoweringEngine:
                 expr,
             )
 
-        # 3. Record field projection
-        obj_val = self._lower_expr(expr.value, scope, state, guard)
+        # 3. Record field / property, or Enum member .name / .value
+        obj_val = self._deopt(
+            self._lower_expr(expr.value, scope, state, guard), guard, scope.file_path, expr.value
+        )
+        if isinstance(obj_val.typ, (EnumType, IntEnumType)) and expr.attr in {"name", "value"}:
+            return self._enum_attr(obj_val, expr.attr, scope.file_path, expr)
         if isinstance(obj_val.typ, RecordType):
             for field_def in obj_val.typ.fields:
                 if field_def.name == expr.attr:
                     return TypedExpr(
                         field_def.typ,
                         self.registry.project_record_field(obj_val.typ, obj_val.expr, expr.attr),
+                    )
+            for prop_name, prop_fn in obj_val.typ.properties:
+                if prop_name == expr.attr:
+                    fake_call = ast.Call(func=expr, args=[], keywords=[])
+                    ast.copy_location(fake_call, expr)
+                    return self._inline_function_call(
+                        self._method_symbol(obj_val.typ, prop_name, prop_fn),
+                        fake_call,
+                        scope,
+                        state,
+                        guard,
+                        bound_self=obj_val,
                     )
             raise self._unsupported(
                 f"Record '{obj_val.typ.name}' has no field '{expr.attr}'",
@@ -1371,9 +2077,82 @@ class _LoweringEngine:
             )
 
         raise self._unsupported(
-            f"Unsupported attribute access '.{expr.attr}' on {obj_val.typ}",
+            f"Unsupported attribute access '.{expr.attr}' on {type_display(obj_val.typ)}",
             scope.file_path,
             expr,
+        )
+
+    def _enum_attr(
+        self,
+        obj_val: TypedExpr,
+        attr: str,
+        file_path: Path,
+        node: ast.AST,
+    ) -> TypedExpr:
+        typ = obj_val.typ
+        assert isinstance(typ, (EnumType, IntEnumType))
+        if isinstance(typ, IntEnumType) and attr == "value":
+            return TypedExpr(LiteralType("int", tuple(dict.fromkeys(v for _, v in typ.members))), obj_val.expr)
+        # Aliases share a value; Python reports the first-defined member as canonical.
+        canonical: list[tuple[str, str | int]] = []
+        seen: set[tuple[type, str | int]] = set()
+        for name, val in typ.members:
+            key = (type(val), val)
+            if key not in seen:
+                seen.add(key)
+                canonical.append((name, val))
+        if attr == "name":
+            result_t = LiteralType("str", tuple(name for name, _ in canonical))
+            outs = [self.registry.str_literal_expr(result_t, name) for name, _ in canonical]
+        else:
+            kinds = {type(val) for _, val in canonical}
+            if kinds == {int}:
+                result_t = LiteralType("int", tuple(val for _, val in canonical))
+                outs = [z3.IntVal(val) for _, val in canonical]
+            elif kinds == {str}:
+                result_t = LiteralType("str", tuple(val for _, val in canonical))
+                outs = [self.registry.str_literal_expr(result_t, str(val)) for _, val in canonical]
+            else:
+                raise self._unsupported(
+                    f"'.value' of Enum '{typ.name}' with mixed member value types is not supported",
+                    file_path,
+                    node,
+                )
+        consts = [self.registry.enum_member_expr(typ, name) for name, _ in canonical]
+        acc = outs[-1]
+        for const, out in zip(reversed(consts[:-1]), reversed(outs[:-1]), strict=True):
+            acc = z3.If(obj_val.expr == const, out, acc)
+        return TypedExpr(result_t, acc)
+
+    def _reject_class_scope_names(
+        self, fn: ast.FunctionDef, rec: TadasuType, fn_file: Path
+    ) -> None:
+        """Method defaults/annotations see class-body names first; we resolve module scope."""
+        assert isinstance(rec, RecordType)
+        class_names = {f.name for f in rec.fields} | {n for n, _ in rec.methods} | {
+            n for n, _ in rec.properties
+        }
+        exprs: list[ast.expr] = [*fn.args.defaults, *(d for d in fn.args.kw_defaults if d is not None)]
+        exprs += [a.annotation for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs) if a.annotation]
+        if fn.returns is not None:
+            exprs.append(fn.returns)
+        for expr in exprs:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Name) and sub.id in class_names:
+                    raise self._unsupported(
+                        f"'{sub.id}' in a method default or annotation refers to the class body, "
+                        "which is not supported",
+                        fn_file,
+                        sub,
+                    )
+
+    def _method_symbol(self, rec: RecordType, name: str, fn: ast.FunctionDef) -> ResolvedSymbol:
+        return ResolvedSymbol(
+            kind=SymbolKind.FUNCTION,
+            module_name=rec.module_name,
+            file_path=self._record_files.get(rec.qualname, Path(rec.module_name)),
+            name=f"{rec.name}.{name}",
+            node=fn,
         )
 
     def _lower_call(
@@ -1404,6 +2183,24 @@ class _LoweringEngine:
                 and call.func.id not in scope.local_shadowed
             ):
                 return self._lower_builtin_call(call.func.id, call, scope, state, guard)
+            if isinstance(call.func, ast.Attribute):
+                obj_val = self._deopt(
+                    self._lower_expr(call.func.value, scope, state, guard),
+                    guard,
+                    scope.file_path,
+                    call.func.value,
+                )
+                if isinstance(obj_val.typ, RecordType):
+                    for m_name, m_fn in obj_val.typ.methods:
+                        if m_name == call.func.attr:
+                            return self._inline_function_call(
+                                self._method_symbol(obj_val.typ, m_name, m_fn),
+                                call,
+                                scope,
+                                state,
+                                guard,
+                                bound_self=obj_val,
+                            )
             raise self._unsupported(
                 f"Unsupported call target '{ast.unparse(call.func)}'",
                 scope.file_path,
@@ -1453,7 +2250,9 @@ class _LoweringEngine:
         if name == "abs":
             if len(call.args) != 1:
                 raise self._unsupported("'abs()' takes exactly 1 argument", scope.file_path, call)
-            val = self._lower_expr(call.args[0], scope, state, guard)
+            val = self._deopt(
+                self._lower_expr(call.args[0], scope, state, guard), guard, scope.file_path, call.args[0]
+            )
             x = self._to_int(val, scope.file_path, call.args[0])
             return TypedExpr(IntType(), z3.If(x >= 0, x, -x))
 
@@ -1464,7 +2263,10 @@ class _LoweringEngine:
                     scope.file_path,
                     call,
                 )
-            vals = [self._lower_expr(a, scope, state, guard) for a in call.args]
+            vals = [
+                self._deopt(self._lower_expr(a, scope, state, guard), guard, scope.file_path, a)
+                for a in call.args
+            ]
             ints = [self._to_int(v, scope.file_path, a) for v, a in zip(vals, call.args, strict=True)]
             acc = ints[0]
             is_min = name == "min"
@@ -1481,7 +2283,9 @@ class _LoweringEngine:
         # name == "int"
         if len(call.args) != 1:
             raise self._unsupported("'int()' takes exactly 1 argument", scope.file_path, call)
-        val = self._lower_expr(call.args[0], scope, state, guard)
+        val = self._deopt(
+            self._lower_expr(call.args[0], scope, state, guard), guard, scope.file_path, call.args[0]
+        )
         return TypedExpr(IntType(), self._to_int(val, scope.file_path, call.args[0]))
 
     def _construct_record_call(
@@ -1506,7 +2310,7 @@ class _LoweringEngine:
             field_def = fields[idx]
             val = self._lower_expr(arg_node, scope, state, guard)
             bound[field_def.name] = self._coerce_to_type(
-                val, field_def.typ, scope.file_path, arg_node
+                val, field_def.typ, scope.file_path, arg_node, guard
             )
 
         field_map = {f.name: f for f in fields}
@@ -1527,7 +2331,7 @@ class _LoweringEngine:
             field_def = field_map[kw.arg]
             val = self._lower_expr(kw.value, scope, state, guard)
             bound[kw.arg] = self._coerce_to_type(
-                val, field_def.typ, scope.file_path, kw.value
+                val, field_def.typ, scope.file_path, kw.value, guard
             )
 
         defining_file = self._record_files.get(rec_type.qualname, cls_sym.file_path)
@@ -1562,6 +2366,7 @@ class _LoweringEngine:
         caller_scope: _LexicalScope,
         caller_state: _BlockState,
         guard: z3.BoolRef,
+        bound_self: TypedExpr | None = None,
     ) -> TypedExpr:
         if not isinstance(sym.node, ast.FunctionDef):
             raise self._unsupported(
@@ -1578,7 +2383,7 @@ class _LoweringEngine:
                 caller_scope.file_path,
                 call,
             )
-        if fn.decorator_list:
+        if fn.decorator_list and bound_self is None:
             raise self._unsupported(
                 f"Decorators on helper function '{sym.name}' are not supported",
                 fn_file,
@@ -1595,10 +2400,17 @@ class _LoweringEngine:
                 fn,
             )
 
+        if bound_self is not None:
+            self._reject_class_scope_names(fn, bound_self.typ, fn_file)
         ret_type = self.registry.resolve_annotation(fn_file, fn.returns, self.resolver)
 
         pos_params = [*fn.args.posonlyargs, *fn.args.args]
         kwonly_params = list(fn.args.kwonlyargs)
+        self_name: str | None = None
+        if bound_self is not None:
+            # 'self' is bound to the receiver and never passed explicitly.
+            self_name = pos_params[0].arg
+            pos_params = pos_params[1:]
         all_params = [*pos_params, *kwonly_params]
 
         param_types: dict[str, TadasuType] = {}
@@ -1622,7 +2434,7 @@ class _LoweringEngine:
         for p, arg_node in zip(pos_params, call.args, strict=False):
             val = self._lower_expr(arg_node, caller_scope, caller_state, guard)
             bound_env[p.arg] = self._coerce_to_type(
-                val, param_types[p.arg], caller_scope.file_path, arg_node
+                val, param_types[p.arg], caller_scope.file_path, arg_node, guard
             )
 
         posonly_names = {p.arg for p in fn.args.posonlyargs}
@@ -1643,7 +2455,7 @@ class _LoweringEngine:
                 )
             val = self._lower_expr(kw.value, caller_scope, caller_state, guard)
             bound_env[kw.arg] = self._coerce_to_type(
-                val, param_types[kw.arg], caller_scope.file_path, kw.value
+                val, param_types[kw.arg], caller_scope.file_path, kw.value, guard
             )
 
         defaults_map: dict[str, ast.expr] = {}
@@ -1667,6 +2479,10 @@ class _LoweringEngine:
                 # Default parameter expressions evaluate in the callee's defining module scope.
                 d_val = self._lower_expr(maybe_default, default_scope, default_state, guard)
                 bound_env[p.arg] = self._coerce_to_type(d_val, param_types[p.arg], fn_file, maybe_default)
+
+        if bound_self is not None and self_name is not None:
+            bound_env[self_name] = bound_self
+            param_types[self_name] = bound_self.typ
 
         callee_scope = _LexicalScope(
             file_path=fn_file,

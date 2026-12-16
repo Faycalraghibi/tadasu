@@ -255,7 +255,8 @@ def test_unknown_on_nonlinear_timeout_and_solver_unknown_branches(
     )
 
     timeouts_seen: list[Any] = []
-    outcomes = iter([z3.unknown])
+    # Query 1 unknown, then the bounded fallback search is also unknown.
+    outcomes = iter([z3.unknown, z3.unknown])
 
     class FakeSolver:
         def set(self, key: str, value: Any) -> None:
@@ -273,7 +274,8 @@ def test_unknown_on_nonlinear_timeout_and_solver_unknown_branches(
     assert r_q1_unknown.status == Verdict.UNKNOWN
     assert r_q1_unknown.failure is None
     assert r_q1_unknown.diagnostic is not None
-    assert timeouts_seen == [10]
+    assert timeouts_seen[0] == 10
+    assert len(timeouts_seen) == 2
 
     # Query 1 unsat, Query 2 unknown
     timeouts_seen.clear()

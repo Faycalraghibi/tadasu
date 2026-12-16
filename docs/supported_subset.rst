@@ -1,5 +1,5 @@
-Supported Python Subset (v1)
-==============================
+Supported Python Subset
+=======================
 
 ``tadasu`` compiles laws and their reachable pure-Python dependencies into Z3
 constraints using a closed, statically typed subset. Any construct outside the
@@ -39,20 +39,53 @@ functions may omit ``-> None`` or annotate ``-> None``).
    * - ``typing.Literal[...]``
      - ``z3.EnumSort`` (homogeneous ``str``) or finite disjunction (``int`` / ``bool``)
      - Must contain homogeneous ``str``, ``int``, or ``bool`` literals. Mixed-kind
-       ``Literal["a", 1]`` is ``UNSUPPORTED`` in v1.
+       ``Literal["a", 1]`` is ``UNSUPPORTED``.
    * - ``@dataclass(frozen=True)`` and ``typing.NamedTuple``
      - ``z3.Datatype`` (single constructor)
      - Must be immutable (``frozen=True`` required for ``@dataclass``), no base
        inheritance (other than ``NamedTuple``), no ``__post_init__``, and all
-       fields annotated with supported v1 types. Supports positional/keyword
+       fields annotated with supported types. Supports positional/keyword
        construction, immutable default literals, field reads (``obj.field``),
        and structural ``==`` / ``!=``.
 
-**Explicitly unsupported types in v1:** ``float``, ``Decimal``, ``str`` (except
-inside ``Literal[...]``, ``Enum`` member values, ``assert`` messages, and
-``raise`` exception arguments), ``bytes``, ``None`` / ``Optional[T]``, ``Union``,
-``list``, ``dict``, ``set``, ``tuple`` (other than ``NamedTuple``), mutable
-classes, ``Callable``, and generics.
+   * - ``Optional[T]`` / ``T | None``
+     - ``z3.Datatype`` (``None`` | ``some(T)``)
+     - ``None`` literals, ``x is None`` / ``x is not None``, ``==`` against
+       ``None`` or values, and truthiness. Using a possibly-``None`` value where
+       a concrete value is required (arithmetic, ordering, attribute access,
+       tuple indexing, passing it as ``T``) adds an obligation that it is not
+       ``None`` on that path; if it can be, the law is ``FALSIFIED`` with
+       ``UnhandledException`` (Python's ``TypeError`` / ``AttributeError``).
+       Narrowing with ``if x is None: return ...`` discharges it. Returning or
+       passing a possibly-``None`` value where ``T`` is declared is reported
+       the same way as a static type violation, even though CPython itself
+       would not raise there.
+   * - ``tuple[T1, ..., Tn]``
+     - ``z3.Datatype`` (one constructor)
+     - Fixed arity only (``tuple[int, ...]`` is ``UNSUPPORTED``). Tuple literals,
+       integer-literal indexing (``t[0]``, ``t[-1]``), unpacking
+       (``a, b = t``), structural ``==``, ``x in (a, b, c)``, and iteration in
+       ``for`` loops.
+
+**Record methods:** frozen dataclasses and ``NamedTuple`` classes may define
+plain instance methods (``def total(self) -> int``) and ``@property`` getters;
+calls are inlined like helper functions. Methods with other decorators
+(``@staticmethod``, ``@classmethod``) are ignored and ``UNSUPPORTED`` only
+if called; a method default or annotation that names a class member is
+``UNSUPPORTED``. Special (dunder) methods such as
+``__eq__``, ``__add__``, or ``__post_init__`` stay ``UNSUPPORTED`` because they
+would change the structural semantics ``tadasu`` models. String forward
+references (``other: "Money"``) are resolved statically.
+
+**Enum attributes:** ``member.name`` (a ``Literal`` of member names, aliases
+resolve to the canonical name) and ``member.value`` (``int`` or ``str``
+literal values; mixed value types are ``UNSUPPORTED``).
+
+**Explicitly unsupported types:** ``float``, ``Decimal``, ``str`` (except
+inside ``Literal[...]``, ``Enum`` names/values, ``assert`` messages, and
+``raise`` exception arguments), ``bytes``, ``Union`` other than ``T | None``,
+variable-length tuples, ``list``, ``dict``, ``set``, mutable classes,
+inheritance, ``Callable``, and generics.
 
 Supported Statements and Expressions
 ------------------------------------
@@ -73,9 +106,20 @@ Supported Statements and Expressions
   If preconditions make the ``raise`` branch unreachable, verification succeeds
   (``PROVED``). If any valid input can reach ``raise``, the law is
   ``FALSIFIED`` with failure kind ``UnhandledException``.
-  ``try / except`` blocks are ``UNSUPPORTED`` in v1.
-- **Unsupported statements:** ``for``, ``while``, ``try / except``, ``with``,
-  ``match``, comprehensions, lambdas, nested ``def`` / ``class`` definitions,
+  ``try / except`` blocks are ``UNSUPPORTED``.
+- **Bounded loops:** ``for`` over ``range(...)`` with compile-time constant
+  arguments (at most 128 iterations) or over a fixed-size tuple. Loops are
+  unrolled; ``for ... else`` is supported. ``break`` and ``continue`` are
+  ``UNSUPPORTED``.
+- **Pattern matching:** ``match`` with literal and enum value patterns,
+  ``None`` / ``True`` / ``False``, captures and ``_``, ``as`` patterns, ``|``
+  alternatives without captures, fixed-size tuple sequence patterns, record
+  class patterns (positional in field order, or by keyword), ``int()`` /
+  ``bool()``, and ``if`` guards (captures stay bound when a guard fails, as in
+  CPython). Positional class sub-patterns on ``@dataclass(match_args=False)``,
+  star patterns, and mapping patterns are ``UNSUPPORTED``.
+- **Unsupported statements:** ``while``, ``try / except``, ``with``,
+  comprehensions, lambdas, nested ``def`` / ``class`` definitions,
   ``global`` / ``nonlocal``, ``*args``, and ``**kwargs``.
 
 Operators and Built-ins
@@ -90,9 +134,13 @@ Operators and Built-ins
   positional arguments of ``int`` / ``bool`` / ``IntEnum``), ``bool(x)``, and
   ``int(x)`` on ``int`` / ``bool`` / ``IntEnum``.
 - **Comparisons:** ``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=`` (including
-  chained comparisons such as ``a <= b < c`` without duplicating terms), plus
-  ``is`` / ``is not`` when comparing against ``bool`` literals (``True``,
-  ``False``) or ``Enum`` / ``IntEnum`` members.
+  chained comparisons such as ``a <= b < c`` without duplicating terms),
+  ``is`` / ``is not`` when comparing against ``None``, ``bool`` literals
+  (``True``, ``False``) or ``Enum`` / ``IntEnum`` members, and ``in`` /
+  ``not in`` against fixed-size tuples. Because ``bool`` and ``IntEnum`` are
+  subclasses of ``int``, identity checks (``x is True``, ``case True:``,
+  ``case bool():``, ``x is Level.LOW``) on a value declared ``int`` are
+  ``UNSUPPORTED``.
 - **Boolean logic:** ``and``, ``or``, ``not`` with left-to-right short-circuit
   path guarding.
 
@@ -137,12 +185,12 @@ Cross-Module References and Configuration
   the working directory, ``[tool.tadasu].roots``, and ``--root`` flags. An
   implementation module may contain impure functions (I/O, logging, database
   calls) alongside pure functions; as long as a law's reachable call graph stays
-  within the v1 subset, verification succeeds.
+  within the supported subset, verification succeeds.
 - **DAG call graph:** Direct and mutual recursion are rejected as
   ``UNSUPPORTED``.
 - **Allowed stdlib imports:** ``tadasu`` (``law``, ``require``), ``enum``
   (``Enum``, ``IntEnum``), ``dataclasses`` (``dataclass``), and ``typing``
-  (``Literal``, ``NamedTuple``, ``Final``).
+  (``Literal``, ``NamedTuple``, ``Final``, ``Optional``).
 - **Module-level constants:** Single-assignment module globals (for example
   ``MAX_DISCOUNT_BPS = 5_000`` or ``RATE: Final[int] = 500``) whose initializer
   is a pure constant expression.

@@ -403,13 +403,13 @@ def test_resolve_name_and_attribute_for_allowed_stdlib_types(tmp_path: Path) -> 
     mod.write_text(
         "import enum\n"
         "from dataclasses import dataclass\n"
-        "from typing import Literal, Optional\n",
+        "from typing import Literal, Optional, Union\n",
         encoding="utf-8",
     )
     resolver = ProjectResolver([tmp_path])
     dc_sym = resolver.resolve_name(mod, "dataclass")
     lit_sym = resolver.resolve_name(mod, "Literal")
-    opt_sym = resolver.resolve_name(mod, "Optional")
+    opt_sym = resolver.resolve_name(mod, "Union")
     enum_sym = resolver.resolve_attribute(mod, py_ast.Name(id="enum"), "Enum")
 
     assert dc_sym is not None and dc_sym.kind == SymbolKind.STDLIB_TYPE

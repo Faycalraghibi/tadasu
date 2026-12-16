@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import z3
@@ -17,9 +18,11 @@ from tadasu.discovery import (
 )
 from tadasu.git_lock import verify_laws_locked
 from tadasu.lowering import lower_law
-from tadasu.merkle import VerdictCache, compute_slice_merkle_key
+from tadasu.merkle import VerdictCache, compute_slice_merkle_key, compute_slice_positions_digest
 from tadasu.models import (
     CheckReport,
+    Diagnostic,
+    SourceSpan,
     LawResult,
     OperationalError,
     UnsupportedFeatureError,
@@ -96,14 +99,19 @@ def check_paths(
     if locked_against is not None:
         verify_laws_locked(locked_against, resolved_base_dir, law_files)
 
+    resolver = ProjectResolver(resolver_roots, display_base=resolved_base_dir)
     discovered_laws: list[DiscoveredLaw] = []
     for law_file in law_files:
-        discovered_laws.extend(discover_laws_in_file(law_file, resolved_base_dir))
+        for found in discover_laws_in_file(law_file, resolved_base_dir):
+            # Laws outside base_dir would otherwise show absolute paths in headers only.
+            rel_file = resolver.display_path(found.file_path)
+            discovered_laws.append(
+                replace(found, rel_file=rel_file, law_id=f"{rel_file}::{found.func_name}")
+            )
 
     if not discovered_laws:
         raise OperationalError(f"No @law or law_* functions discovered under {resolved_base_dir}")
 
-    resolver = ProjectResolver(resolver_roots)
     cache = VerdictCache(effective_cache_dir, enabled=use_cache)
     z3_version = z3.get_version_string()
 
@@ -137,11 +145,13 @@ def check_paths(
             timeout_ms=law_timeout_ms,
         )
 
+        positions = compute_slice_positions_digest(law_slice)
         cached_result = cache.get(
             merkle_key,
             discovered.law_id,
             discovered.rel_file,
             discovered.line,
+            positions,
         )
         if cached_result is not None:
             results.append(cached_result)
@@ -149,6 +159,22 @@ def check_paths(
 
         try:
             lowered = lower_law(law_slice, resolver)
+        except z3.Z3Exception as exc:
+            results.append(
+                LawResult(
+                    law_id=discovered.law_id,
+                    file=discovered.rel_file,
+                    line=discovered.line,
+                    status=Verdict.UNSUPPORTED,
+                    cached=False,
+                    duration_ms=(time.perf_counter() - law_start) * 1000.0,
+                    diagnostic=Diagnostic(
+                        f"Internal Z3 error while lowering (please report): {exc}",
+                        SourceSpan(discovered.rel_file, discovered.line),
+                    ),
+                )
+            )
+            continue
         except UnsupportedFeatureError as exc:
             result = LawResult(
                 law_id=discovered.law_id,
@@ -159,12 +185,12 @@ def check_paths(
                 duration_ms=(time.perf_counter() - law_start) * 1000.0,
                 diagnostic=exc.diagnostic,
             )
-            cache.put(merkle_key, result)
+            cache.put(merkle_key, result, positions)
             results.append(result)
             continue
 
         result = verify_lowered_law(lowered, default_timeout_ms=effective_timeout_ms)
-        cache.put(merkle_key, result)
+        cache.put(merkle_key, result, positions)
         results.append(result)
 
     total_duration_ms = (time.perf_counter() - run_start) * 1000.0

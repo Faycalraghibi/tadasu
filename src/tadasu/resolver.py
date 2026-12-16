@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ _ALLOWED_STDLIB_SYMBOLS: dict[str, frozenset[str]] = {
     "tadasu.runtime": frozenset({"law", "require"}),
     "enum": frozenset({"Enum", "IntEnum"}),
     "dataclasses": frozenset({"dataclass"}),
-    "typing": frozenset({"Literal", "NamedTuple", "Final"}),
+    "typing": frozenset({"Literal", "NamedTuple", "Final", "Optional"}),
 }
 
 _MUTABLE_BUILTIN_CALLS: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
@@ -130,6 +131,23 @@ def _extract_pattern_names(pattern: ast.pattern) -> list[str]:
     return names
 
 
+def parse_forward_ref(node: ast.Constant, display_file: str) -> ast.expr:
+    """Parse a string annotation such as ``"Money"`` into an expression with ``node``'s location."""
+    assert isinstance(node.value, str)
+    try:
+        parsed = ast.parse(node.value.strip(), mode="eval").body
+    except SyntaxError as exc:
+        raise UnsupportedFeatureError(
+            Diagnostic(
+                f"Invalid string annotation {node.value!r}",
+                SourceSpan(display_file, node.lineno, node.col_offset),
+            )
+        ) from exc
+    for sub in ast.walk(parsed):
+        ast.copy_location(sub, node)
+    return parsed
+
+
 def _collect_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
     """Collect parameter and locally bound variable names inside a function body."""
     names: set[str] = set()
@@ -191,7 +209,8 @@ def _collect_local_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> froze
 class ProjectResolver:
     """Pure-AST symbol resolver and transitive dependency slicer."""
 
-    def __init__(self, roots: Sequence[Path]) -> None:
+    def __init__(self, roots: Sequence[Path], display_base: Path | None = None) -> None:
+        self._display_base = display_base.resolve() if display_base is not None else None
         expanded: list[Path] = []
         seen: set[Path] = set()
         for raw_root in roots:
@@ -213,6 +232,12 @@ class ProjectResolver:
             resolved = file_path.resolve()
         except OSError:
             return file_path.as_posix()
+        # Prefer the project base so law headers and failure spans agree on paths.
+        if self._display_base is not None:
+            try:
+                return Path(os.path.relpath(resolved, self._display_base)).as_posix()
+            except ValueError:  # different drive on Windows
+                return resolved.as_posix()
         for root in sorted(self._roots, key=lambda p: len(p.parts), reverse=True):
             try:
                 return resolved.relative_to(root).as_posix()
@@ -913,6 +938,28 @@ class ProjectResolver:
                         f"Cannot resolve import '{dotted}' in {file_path}:{lineno}"
                     )
 
+    def _forward_refs(self, file_path: Path, ann: ast.expr) -> list[ast.Constant]:
+        """String forward references in ``ann``, skipping ``Literal[...]`` payloads."""
+        if isinstance(ann, ast.Constant):
+            return [ann] if isinstance(ann.value, str) else []
+        if isinstance(ann, ast.Subscript):
+            base = ann.value
+            sym = (
+                self.resolve_name(file_path, base.id)
+                if isinstance(base, ast.Name)
+                else self.resolve_attribute(file_path, base.value, base.attr)
+                if isinstance(base, ast.Attribute)
+                else None
+            )
+            if sym is not None and sym.kind == SymbolKind.STDLIB_TYPE and sym.name == "Literal":
+                return []
+            return self._forward_refs(file_path, ann.slice)
+        if isinstance(ann, ast.Tuple):
+            return [r for elt in ann.elts for r in self._forward_refs(file_path, elt)]
+        if isinstance(ann, ast.BinOp):
+            return self._forward_refs(file_path, ann.left) + self._forward_refs(file_path, ann.right)
+        return []
+
     def collect_law_slice(self, law: DiscoveredLaw) -> LawSlice:
         """Collect all transitively reachable pure symbols for ``law`` in topological order."""
         law_file = law.file_path.resolve()
@@ -955,6 +1002,10 @@ class ProjectResolver:
             sym_key = (symbol.file_path.resolve(), symbol.name)
             if sym_key in visited:
                 return
+            if sym_key in visiting and symbol.kind == SymbolKind.CLASS:
+                # A record naming itself inside its own methods is not recursion; recursive
+                # field types are rejected by the type registry.
+                return
             if sym_key in visiting:
                 idx = visiting.index(sym_key)
                 chain = " -> ".join([*(name for _, name in visiting[idx:]), symbol.name])
@@ -977,7 +1028,7 @@ class ProjectResolver:
             elif isinstance(symbol.node, ast.Assign):
                 _walk_node(symbol.file_path, symbol.node.value, frozenset())
             elif isinstance(symbol.node, ast.AnnAssign):
-                _walk_node(symbol.file_path, symbol.node.annotation, frozenset())
+                _walk_annotation(symbol.file_path, symbol.node.annotation)
                 if symbol.node.value is not None:
                     _walk_node(symbol.file_path, symbol.node.value, frozenset())
             visiting.pop()
@@ -993,18 +1044,18 @@ class ProjectResolver:
             # Annotations and default argument values evaluate in module scope
             for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
                 if arg.annotation is not None:
-                    _walk_node(file_path, arg.annotation, frozenset())
+                    _walk_annotation(file_path, arg.annotation)
             if fn.args.vararg is not None and fn.args.vararg.annotation is not None:
-                _walk_node(file_path, fn.args.vararg.annotation, frozenset())
+                _walk_annotation(file_path, fn.args.vararg.annotation)
             if fn.args.kwarg is not None and fn.args.kwarg.annotation is not None:
-                _walk_node(file_path, fn.args.kwarg.annotation, frozenset())
+                _walk_annotation(file_path, fn.args.kwarg.annotation)
             for default in fn.args.defaults:
                 _walk_node(file_path, default, frozenset())
             for kw_default in fn.args.kw_defaults:
                 if kw_default is not None:
                     _walk_node(file_path, kw_default, frozenset())
             if fn.returns is not None:
-                _walk_node(file_path, fn.returns, frozenset())
+                _walk_annotation(file_path, fn.returns)
 
             local_shadowed = _collect_local_bindings(fn)
             for stmt in fn.body:
@@ -1045,7 +1096,7 @@ class ProjectResolver:
                 if isinstance(stmt, ast.FunctionDef):
                     _walk_function(file_path, stmt)
                 elif isinstance(stmt, ast.AnnAssign):
-                    _walk_node(file_path, stmt.annotation, frozenset())
+                    _walk_annotation(file_path, stmt.annotation)
                     if stmt.value is not None:
                         _walk_node(file_path, stmt.value, frozenset())
                 elif isinstance(stmt, ast.Assign):
@@ -1069,11 +1120,21 @@ class ProjectResolver:
             for elt in elts:
                 _walk_node(file_path, elt, frozen_comp)
 
+        def _walk_annotation(file_path: Path, ann: ast.expr) -> None:
+            _walk_node(file_path, ann, frozenset())
+            for ref in self._forward_refs(file_path, ann):
+                _walk_annotation(file_path, parse_forward_ref(ref, self._display_path(file_path)))
+
         def _walk_node(
             file_path: Path,
             node: ast.AST,
             local_shadowed: frozenset[str],
         ) -> None:
+            if isinstance(node, ast.AnnAssign):
+                _walk_annotation(file_path, node.annotation)
+                if node.value is not None:
+                    _walk_node(file_path, node.value, local_shadowed)
+                return
             if isinstance(node, ast.FunctionDef):
                 raise UnsupportedFeatureError(
                     Diagnostic(

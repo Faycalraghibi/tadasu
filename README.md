@@ -6,7 +6,8 @@
 
 - **Hard trust boundary:** Application modules require **zero** `tadasu` imports. Invariants live in separate `laws.py` files owned by humans and protected via Git `CODEOWNERS` and `tadasu check --locked-against <git-ref>`.
 - **Zero execution during verification:** `tadasu` parses each law and its transitive pure-Python call graph via Python's built-in `ast` module—never importing or executing project code.
-- **Exact Python semantics:** Models arbitrary-precision `int`, `bool`, `enum.Enum`, `enum.IntEnum`, `typing.Literal`, `@dataclass(frozen=True)`, `typing.NamedTuple`, exact Python negative floor division (`//`) and modulo (`%`), `ZeroDivisionError`, reachable `raise` paths, and two-query vacuity detection (`VACUOUS` vs `PROVED`).
+- **Exact Python semantics:** Models arbitrary-precision `int`, `bool`, `enum.Enum`, `enum.IntEnum` (including `.name` / `.value`), `typing.Literal`, `Optional[T]` / `T | None`, fixed-size `tuple[...]`, `@dataclass(frozen=True)` and `typing.NamedTuple` (with pure methods and `@property`), `match` statements, bounded `for` loops, exact Python negative floor division (`//`) and modulo (`%`), `ZeroDivisionError`, `None` misuse (`TypeError` / `AttributeError`), and reachable `raise` paths.
+- **No vacuous proofs:** Contradictory `require(...)` preconditions *and* law assertions that no valid input can reach are reported as `VACUOUS`, never `PROVED`.
 - **Transitive Merkle AST caching:** Unchanged function graphs re-verify in milliseconds from `.tadasu_cache/`.
 
 ## Installation
@@ -119,17 +120,20 @@ tadasu check [PATHS...]
   --locked-against <GIT_REF>  Abort with exit code 3 if any law file differs from GIT_REF
   --root <DIR>                Additional module resolution root (repeatable)
 
+  --github                    Also emit GitHub Actions annotations (not with --json)
+
+tadasu init [DIR]             Create a starter laws.py (never overwrites)
 tadasu cache-clear [--cache-dir <PATH>] [--json]
 tadasu --version
 ```
 
 | Verdict | Meaning | Counts as Pass? |
 |---|---|---|
-| `PROVED` | Preconditions are satisfiable and Z3 proved `unsat` for every failure path. | Yes |
-| `FALSIFIED` | Z3 found a counterexample satisfying preconditions that fails an `assert`, divides by zero, or hits `raise`. | No |
-| `VACUOUS` | Preconditions (`require`) are contradictory (satisfied by zero inputs). | No |
+| `PROVED` | Preconditions are satisfiable, every law `assert` is reachable, and Z3 proved `unsat` for every failure path. | Yes |
+| `FALSIFIED` | Z3 found a counterexample satisfying preconditions that fails an `assert`, divides by zero, hits `raise`, or uses a value that may be `None`. | No |
+| `VACUOUS` | Preconditions (`require`) are contradictory (satisfied by zero inputs), or a law `assert` is unreachable. | No |
 | `UNKNOWN` | Z3 timed out or returned `unknown`. | No |
-| `UNSUPPORTED` | A law or reachable dependency uses Python constructs outside the v1 subset. | No |
+| `UNSUPPORTED` | A law or reachable dependency uses Python constructs outside the supported subset. | No |
 
 **Process exit codes:**
 
@@ -137,6 +141,12 @@ tadasu --version
 - `1`: One or more laws returned `FALSIFIED` or `VACUOUS`.
 - `2`: Zero `FALSIFIED` / `VACUOUS` laws, and one or more laws returned `UNKNOWN` or `UNSUPPORTED`.
 - `3`: Operational error (syntax error, unresolved import, zero laws discovered, invalid CLI arguments/config, or `--locked-against` tamper violation).
+
+## Integrations
+
+- **GitHub Actions:** `tadasu check --locked-against origin/main --github` annotates failing laws inline on the PR.
+- **pre-commit:** add `{repo: https://github.com/Faycalraghibi/tadasu, rev: v0.2.0, hooks: [{id: tadasu}]}`.
+- **pytest:** `pytest --tadasu` reports each law as a test item (opt-in; installed automatically with `tadasu`).
 
 ## Documentation
 
@@ -153,4 +163,4 @@ Or with `uv`:
 uv run python -m sphinx -W -b html docs docs/_build/html
 ```
 
-Open `docs/_build/html/index.html` for the full guide covering law authoring, the v1 supported Python subset, exact floor-division semantics, Git `CODEOWNERS` / CI workflows, and the Python API reference.
+Open `docs/_build/html/index.html` for the full guide covering law authoring, the supported Python subset, exact floor-division semantics, Git `CODEOWNERS` / CI workflows, and the Python API reference.

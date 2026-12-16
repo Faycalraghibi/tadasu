@@ -4,9 +4,23 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tadasu"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Python AST-to-Z3 symbolic verification for Python laws"
+readme = "README.md"
 requires-python = ">=3.11"
+keywords = ["formal-verification", "z3", "smt", "symbolic-execution", "invariants", "contracts"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+    "Framework :: Pytest",
+]
 dependencies = [
     "z3-solver>=4.13.0",
 ]
@@ -22,11 +36,23 @@ docs = [
     "sphinx-copybutton>=0.5.2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Faycalraghibi/tadasu"
+Repository = "https://github.com/Faycalraghibi/tadasu"
+Issues = "https://github.com/Faycalraghibi/tadasu/issues"
+Changelog = "https://github.com/Faycalraghibi/tadasu/blob/main/CHANGELOG.md"
+
 [project.scripts]
 tadasu = "tadasu.cli:main"
 
+[project.entry-points.pytest11]
+tadasu = "tadasu.pytest_plugin"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/tadasu"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [".github", "docs/superpowers", "docs/_build"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

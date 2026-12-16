@@ -106,6 +106,21 @@ Discovers and verifies ``@law`` and ``law_*`` invariants statically via Z3.
      - Additional module resolution root for static import resolution.
        Repeatable.
 
+   * - ``--github``
+     - Also print GitHub Actions annotations for laws that are not ``PROVED``.
+       Mutually exclusive with ``--json``.
+
+``tadasu init``
+~~~~~~~~~~~~~~~
+
+.. code-block:: text
+
+   tadasu init [DIRECTORY]
+
+Writes a starter ``laws.py`` with one example law into ``DIRECTORY`` (default:
+the current directory). Exits with code ``3`` instead of overwriting an existing
+``laws.py``.
+
 ``tadasu cache-clear``
 ~~~~~~~~~~~~~~~~~~~~~~
 
